@@ -1,0 +1,14 @@
+{
+  "track_buffer_sec": 1,
+  "obs_file": "out_buf1/obs.json",
+  "confirm_sec": 2,
+  "grace_sec": 2,
+  "link_dist_px": null,
+  "split": 0.6,
+  "tune_metrics": {
+    "join_f1": 0.9333333333333333,
+    "leave_f1": 0.9333333333333333,
+    "dwell_mae_med": 0.0,
+    "matched": 7
+  }
+}

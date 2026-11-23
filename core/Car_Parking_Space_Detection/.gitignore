@@ -1,0 +1,25 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Editor / OS cruft
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Generated output
+*.avi
+output.mp4
+
+# Model weights (auto-downloaded)
+*.pt
+
+# Generated datasets and trained models
+Source Code/data/
+Source Code/models/

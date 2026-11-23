@@ -1,0 +1,4 @@
+Half-covered bay rule:
+- Mark label = 1 (occupied) if >= 50% of a vehicle's body/hood lies inside the 107x48 px bay box.
+- Mark label = 0 (empty) if a car is only clipping the corner/line (< 50% overlap) or is driving in the aisle.
+Hard cases noted during inspection:

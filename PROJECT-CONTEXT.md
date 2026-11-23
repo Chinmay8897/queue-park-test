@@ -1,0 +1,7 @@
+# Project Context
+
+- **Project Name & Purpose**: Queue & Parking Analytics Studio — a local full-stack web application that lets users upload any video format (`.mp4`, `.avi`, `.mov`, `.mkv`, `.webm`) of pedestrian queues or vehicle parking lots, customize the Region of Interest (ROI) on Frame 0, execute the verified v3.1 computer-vision and `DwellEngine` models locally, and play back the annotated H.264 video alongside interactive telemetry charts.
+- **Tech Stack**: Next.js 16 (App Router, TypeScript, Tailwind CSS, Recharts, HTML5 Canvas) + FastAPI (Python 3.11+, Pydantic v2, OpenCV, PyTorch, Ultralytics YOLOv11m, ByteTrack, FFmpeg).
+- **Current Phase**: Local Full-Stack Application Build (wrapping frozen Colab repository at commit `3e8539a` inside `core/`).
+- **Key Constraints**: `core/` is strictly read-only; `dwell_engine.py` must never be modified; all uploaded videos must be normalized to Constant Frame Rate (CFR) via `ffmpeg` before inference and transcoded to H.264 (`libx264 -pix_fmt yuv420p -movflags +faststart`) for browser `<video>` playback.
+- **Definition of Done**: Upload any video format (or select a built-in Colab benchmark preset) -> run Queue, Fixed-Bay Parking, or Dynamic Parking pipeline -> play annotated video with bounding boxes, IDs, timers, and HUD + inspect KPI cards, time-series charts, and exportable `events.csv` with all unit and API tests passing.
