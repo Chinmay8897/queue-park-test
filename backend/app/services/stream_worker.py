@@ -18,6 +18,14 @@ from app.errors import InferenceExecutionError, NotFoundError
 from app.schemas.job import SummaryMetrics
 from app.schemas.stream import LiveTelemetryPacket, StreamStartRequest
 from app.services.frame_source import BaseFrameSource
+from app.services.tracking_helpers import (
+    build_roi_mask,
+    create_stationarity_filter,
+    draw_tracking_annotations,
+    extract_roi_tracks,
+    run_yolo_track,
+    write_tracker_config,
+)
 
 # Immutable import: Import DwellEngine, summary, and timeseries directly from core
 sys.path.insert(0, str(settings.queue_analytics_path.resolve()))
@@ -27,15 +35,6 @@ except ImportError as err:
     raise ImportError(f"Failed to import dwell_engine from core: {err}") from err
 
 logger = logging.getLogger("queue_parking_studio.stream_worker")
-
-TRACKER_TEMPLATE = """tracker_type: bytetrack
-track_high_thresh: 0.25
-track_low_thresh: 0.1
-new_track_thresh: 0.25
-track_buffer: {buf}
-match_thresh: 0.8
-fuse_score: True
-"""
 
 BAY_WIDTH = 107
 BAY_HEIGHT = 48
@@ -80,12 +79,6 @@ def _bay_boxes(
         )
         for x, y in positions
     ]
-
-
-def _to_np(tensor_or_arr):
-    if hasattr(tensor_or_arr, "cpu"):
-        return tensor_or_arr.cpu().numpy()
-    return np.asarray(tensor_or_arr)
 
 
 class StreamWorker(threading.Thread):
@@ -247,11 +240,16 @@ class StreamWorker(threading.Thread):
                         )
                     )
 
+        confirm_val = (
+            self.req.confirm_park_sec
+            if self.req.mode == "parking_dynamic"
+            else self.req.confirm_sec
+        )
         raw_summary = summary(all_events, t_end)
         raw_summary.update(
             frames=self._frames_processed,
             seconds=round(t_end, 1),
-            confirm=self.req.confirm_sec,
+            confirm=confirm_val,
             grace=self.req.grace_sec,
         )
         if self.req.mode == "parking_fixed":
@@ -512,8 +510,12 @@ class StreamWorker(threading.Thread):
         fps = self.source.fps
 
         tracker_cfg_path = self.workspace_dir / "tracker.yaml"
-        buf_frames = max(1, int(fps * self.req.track_buffer_sec))
-        tracker_cfg_path.write_text(TRACKER_TEMPLATE.format(buf=buf_frames))
+        write_tracker_config(
+            tracker_cfg_path=tracker_cfg_path,
+            mode=self.req.mode,
+            fps=fps,
+            req=self.req,
+        )
 
         target_classes = [0] if self.req.mode == "queue" else [2, 3, 5, 7]
 
@@ -532,8 +534,24 @@ class StreamWorker(threading.Thread):
                 np.int32,
             )
 
+        roi_mask = (
+            build_roi_mask(poly, width, height)
+            if self.req.mode == "parking_dynamic"
+            else None
+        )
+        stationarity_filter = (
+            create_stationarity_filter(self.req)
+            if self.req.mode == "parking_dynamic"
+            else None
+        )
+        eng_confirm = (
+            self.req.confirm_park_sec
+            if self.req.mode == "parking_dynamic"
+            else self.req.confirm_sec
+        )
+
         eng = DwellEngine(
-            confirm_sec=self.req.confirm_sec,
+            confirm_sec=eng_confirm,
             grace_sec=self.req.grace_sec,
             initial_sec=self.req.initial_sec,
             link_dist=self.req.link_dist_px,
@@ -564,39 +582,30 @@ class StreamWorker(threading.Thread):
             self._frames_processed += 1
             self._total_seconds = t
 
-            results = model.track(
-                frame,
-                persist=True,
-                classes=target_classes,
-                tracker=str(tracker_cfg_path),
-                imgsz=self.req.imgsz,
-                conf=self.req.conf,
-                verbose=False,
-            )[0]
+            results = run_yolo_track(
+                model=model,
+                frame=frame,
+                target_classes=target_classes,
+                tracker_cfg_path=tracker_cfg_path,
+                req=self.req,
+                mode=self.req.mode,
+            )
 
-            boxes_obj = results.boxes
-            obs = {}
-            active_boxes = {}
+            roi_obs, raw_tracks, active_boxes = extract_roi_tracks(
+                boxes_obj=results.boxes,
+                poly=poly,
+                mode=self.req.mode,
+                roi_mask=roi_mask,
+                width=width,
+                height=height,
+            )
 
-            if boxes_obj is not None and boxes_obj.id is not None:
-                ids = _to_np(boxes_obj.id).astype(int)
-                coords = _to_np(boxes_obj.xyxy)
-
-                for tid, (x1, y1, x2, y2) in zip(ids, coords):
-                    if self.req.mode == "queue":
-                        anchor = (float((x1 + x2) / 2.0), float(y2))
-                    else:
-                        anchor = (float((x1 + x2) / 2.0), float((y1 + y2) / 2.0))
-
-                    if cv2.pointPolygonTest(poly, anchor, False) >= 0:
-                        obs[int(tid)] = anchor
-                        active_boxes[int(tid)] = (
-                            int(x1),
-                            int(y1),
-                            int(x2),
-                            int(y2),
-                            anchor,
-                        )
+            if self.req.mode == "parking_dynamic" and stationarity_filter is not None:
+                stationary_obs, track_info = stationarity_filter.update(t, raw_tracks)
+                obs = stationary_obs if self.req.stationary_only else roi_obs
+            else:
+                track_info = {}
+                obs = roi_obs
 
             eng.update(t, obs)
             curr_confirmed = {k for k, e in eng.live.items() if e["ok"]}
@@ -629,56 +638,18 @@ class StreamWorker(threading.Thread):
                 eng.events.clear()
                 last_flush_t = t
 
-            # Draw yellow ROI polygon
-            cv2.polylines(frame, [poly], True, (0, 255, 255), 2)
-
-            # Draw bounding boxes and timers
-            for raw_id, (bx1, by1, bx2, by2, anchor) in active_boxes.items():
-                key = eng.alias.get(raw_id, raw_id)
-                if key in eng.live:
-                    is_confirmed = eng.live[key]["ok"]
-                    box_color = (0, 255, 0) if is_confirmed else (0, 165, 255)
-                    cv2.rectangle(frame, (bx1, by1), (bx2, by2), box_color, 2)
-                    ax, ay = int(anchor[0]), int(anchor[1])
-                    cv2.circle(frame, (ax, ay), 5, box_color, -1)
-
-                    if is_confirmed:
-                        w_sec = t - eng.live[key]["t0"]
-                        label = f"ID:{key} {w_sec:.1f}s"
-                        cv2.putText(
-                            frame,
-                            label,
-                            (bx1, max(25, by1 - 10)),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.5,
-                            (0, 255, 0),
-                            2,
-                        )
-
-            # Top HUD bar
-            confirmed_waits = [t - e["t0"] for e in eng.live.values() if e["ok"]]
-            cv2.rectangle(frame, (15, 10), (740, 50), (20, 20, 20), cv2.FILLED)
-            if self.req.mode == "queue":
-                hud = (
-                    f"In queue {len(confirmed_waits)} | avg wait {np.mean(confirmed_waits):.1f}s | longest {max(confirmed_waits):.0f}s"
-                    if confirmed_waits
-                    else "In queue 0 | avg wait 0.0s"
-                )
-            else:
-                hud = (
-                    f"Parked in zone: {len(confirmed_waits)} | avg wait: {np.mean(confirmed_waits):.1f}s | longest: {max(confirmed_waits):.0f}s"
-                    if confirmed_waits
-                    else "Parked in zone: 0 | avg wait: 0.0s"
-                )
-            cv2.putText(
-                frame,
-                hud,
-                (25, 38),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.75,
-                (0, 255, 180),
-                2,
+            draw_tracking_annotations(
+                frame=frame,
+                poly=poly,
+                active_boxes=active_boxes,
+                eng=eng,
+                track_info=track_info,
+                t=t,
+                req=self.req,
+                mode=self.req.mode,
             )
+
+            confirmed_waits = [t - e["t0"] for e in eng.live.values() if e["ok"]]
 
             # Encode annotated frame as JPEG (rate-limited to 30 fps to minimize CPU overhead)
             if wall_now - last_jpeg_encode >= 0.033 or self._stop_event.is_set():

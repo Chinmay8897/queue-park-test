@@ -6,6 +6,7 @@ export type VisionMode = "queue" | "parking_fixed" | "parking_dynamic";
 export type DetectorType = "classical" | "cnn";
 export type SourceInputType = "file" | "rtsp";
 export type ProcessingExecutionMode = "stream" | "batch";
+export type InferenceImageSize = 640 | 960 | 1280;
 
 export interface PresetItem {
   id: string;
@@ -37,7 +38,10 @@ export interface ProcessRequest {
   track_buffer_sec: number;
   window_sec: number;
   conf?: number;
-  imgsz?: number;
+  imgsz?: InferenceImageSize;
+  confirm_warn_sec?: number;
+  confirm_park_sec?: number;
+  stationary_only?: boolean;
 }
 
 export interface SummaryMetrics {
@@ -116,7 +120,10 @@ export interface StreamStartRequest {
   track_buffer_sec: number;
   window_sec: number;
   conf?: number;
-  imgsz?: number;
+  imgsz?: InferenceImageSize;
+  confirm_warn_sec?: number;
+  confirm_park_sec?: number;
+  stationary_only?: boolean;
   target_fps?: number | null;
 }
 

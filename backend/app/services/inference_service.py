@@ -18,6 +18,14 @@ from app.schemas.job import (
     SummaryMetrics,
     TimeSeriesRecord,
 )
+from app.services.tracking_helpers import (
+    build_roi_mask,
+    create_stationarity_filter,
+    draw_tracking_annotations,
+    extract_roi_tracks,
+    run_yolo_track,
+    write_tracker_config,
+)
 
 # Immutable import: Import DwellEngine, summary, and timeseries directly from core
 sys.path.insert(0, str(settings.queue_analytics_path.resolve()))
@@ -26,15 +34,6 @@ try:
 except ImportError as err:
     raise ImportError(f"Failed to import dwell_engine from core: {err}") from err
 
-
-TRACKER_TEMPLATE = """tracker_type: bytetrack
-track_high_thresh: 0.25
-track_low_thresh: 0.1
-new_track_thresh: 0.25
-track_buffer: {buf}
-match_thresh: 0.8
-fuse_score: True
-"""
 
 BAY_WIDTH = 107
 BAY_HEIGHT = 48
@@ -79,12 +78,6 @@ def _bay_boxes(
         )
         for x, y in positions
     ]
-
-
-def _to_np(tensor_or_arr):
-    if hasattr(tensor_or_arr, "cpu"):
-        return tensor_or_arr.cpu().numpy()
-    return np.asarray(tensor_or_arr)
 
 
 class InferenceService:
@@ -502,8 +495,12 @@ class InferenceService:
 
         # Set up ByteTrack tracker config
         tracker_cfg_path = job_dir / "tracker.yaml"
-        buf_frames = max(1, int(fps * req.track_buffer_sec))
-        tracker_cfg_path.write_text(TRACKER_TEMPLATE.format(buf=buf_frames))
+        write_tracker_config(
+            tracker_cfg_path=tracker_cfg_path,
+            mode=mode,
+            fps=fps,
+            req=req,
+        )
 
         # Target classes
         if mode == "queue":
@@ -527,8 +524,14 @@ class InferenceService:
                 np.int32,
             )
 
+        roi_mask = build_roi_mask(poly, width, height) if mode == "parking_dynamic" else None
+        stationarity_filter = (
+            create_stationarity_filter(req) if mode == "parking_dynamic" else None
+        )
+        eng_confirm = req.confirm_park_sec if mode == "parking_dynamic" else req.confirm_sec
+
         eng = DwellEngine(
-            confirm_sec=req.confirm_sec,
+            confirm_sec=eng_confirm,
             grace_sec=req.grace_sec,
             initial_sec=req.initial_sec,
             link_dist=req.link_dist_px,
@@ -541,95 +544,42 @@ class InferenceService:
                 break
             t = i / fps
 
-            results = model.track(
-                frame,
-                persist=True,
-                classes=target_classes,
-                tracker=str(tracker_cfg_path),
-                imgsz=req.imgsz,
-                conf=req.conf,
-                verbose=False,
-            )[0]
+            results = run_yolo_track(
+                model=model,
+                frame=frame,
+                target_classes=target_classes,
+                tracker_cfg_path=tracker_cfg_path,
+                req=req,
+                mode=mode,
+            )
 
-            boxes_obj = results.boxes
-            obs = {}
-            active_boxes = {}
+            roi_obs, raw_tracks, active_boxes = extract_roi_tracks(
+                boxes_obj=results.boxes,
+                poly=poly,
+                mode=mode,
+                roi_mask=roi_mask,
+                width=width,
+                height=height,
+            )
 
-            if boxes_obj is not None and boxes_obj.id is not None:
-                ids = _to_np(boxes_obj.id).astype(int)
-                coords = _to_np(boxes_obj.xyxy)
-
-                for tid, (x1, y1, x2, y2) in zip(ids, coords):
-                    if mode == "queue":
-                        # Foot anchor (cx, y2)
-                        anchor = (float((x1 + x2) / 2.0), float(y2))
-                    else:
-                        # Vehicle center anchor (cx, cy)
-                        anchor = (float((x1 + x2) / 2.0), float((y1 + y2) / 2.0))
-
-                    if cv2.pointPolygonTest(poly, anchor, False) >= 0:
-                        obs[int(tid)] = anchor
-                        active_boxes[int(tid)] = (
-                            int(x1),
-                            int(y1),
-                            int(x2),
-                            int(y2),
-                            anchor,
-                        )
+            if mode == "parking_dynamic" and stationarity_filter is not None:
+                stationary_obs, track_info = stationarity_filter.update(t, raw_tracks)
+                obs = stationary_obs if req.stationary_only else roi_obs
+            else:
+                track_info = {}
+                obs = roi_obs
 
             eng.update(t, obs)
 
-            # Draw yellow ROI polygon
-            cv2.polylines(frame, [poly], True, (0, 255, 255), 2)
-
-            # Draw bounding boxes and timers
-            for raw_id, (bx1, by1, bx2, by2, anchor) in active_boxes.items():
-                key = eng.alias.get(raw_id, raw_id)
-                if key in eng.live:
-                    is_confirmed = eng.live[key]["ok"]
-                    box_color = (0, 255, 0) if is_confirmed else (0, 165, 255)
-                    cv2.rectangle(frame, (bx1, by1), (bx2, by2), box_color, 2)
-                    ax, ay = int(anchor[0]), int(anchor[1])
-                    cv2.circle(frame, (ax, ay), 5, box_color, -1)
-
-                    if is_confirmed:
-                        w_sec = t - eng.live[key]["t0"]
-                        label = f"ID:{key} {w_sec:.1f}s"
-                        cv2.putText(
-                            frame,
-                            label,
-                            (bx1, max(25, by1 - 10)),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.5,
-                            (0, 255, 0),
-                            2,
-                        )
-
-            # HUD bar
-            confirmed_waits = [
-                t - e["t0"] for e in eng.live.values() if e["ok"]
-            ]
-            cv2.rectangle(frame, (15, 10), (740, 50), (20, 20, 20), cv2.FILLED)
-            if mode == "queue":
-                hud = (
-                    f"In queue {len(confirmed_waits)} | avg wait {np.mean(confirmed_waits):.1f}s | longest {max(confirmed_waits):.0f}s"
-                    if confirmed_waits
-                    else "In queue 0 | avg wait 0.0s"
-                )
-            else:
-                hud = (
-                    f"Parked in zone: {len(confirmed_waits)} | avg wait: {np.mean(confirmed_waits):.1f}s | longest: {max(confirmed_waits):.0f}s"
-                    if confirmed_waits
-                    else "Parked in zone: 0 | avg wait: 0.0s"
-                )
-            cv2.putText(
-                frame,
-                hud,
-                (25, 38),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.75,
-                (0, 255, 180),
-                2,
+            draw_tracking_annotations(
+                frame=frame,
+                poly=poly,
+                active_boxes=active_boxes,
+                eng=eng,
+                track_info=track_info,
+                t=t,
+                req=req,
+                mode=mode,
             )
 
             writer.write(frame)
@@ -643,7 +593,7 @@ class InferenceService:
         raw_summary.update(
             frames=i,
             seconds=round(t_end, 1),
-            confirm=req.confirm_sec,
+            confirm=eng_confirm,
             grace=req.grace_sec,
         )
         clean_summary = {

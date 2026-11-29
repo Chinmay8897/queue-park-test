@@ -79,7 +79,10 @@ export default function StudioPage() {
     window_sec: 60.0,
     link_dist_px: 60,
     conf: 0.15,
-    imgsz: 864,
+    imgsz: 960,
+    confirm_warn_sec: 5.0,
+    confirm_park_sec: 15.0,
+    stationary_only: true,
   });
 
   // Streaming Live Telemetry States
@@ -143,6 +146,7 @@ export default function StudioPage() {
           ...prev,
           mode: suggested,
           confirm_sec: suggested === "parking_fixed" ? 1.0 : 2.0,
+          imgsz: suggested === "parking_dynamic" ? 1280 : 960,
         }));
       }
     } catch (err: any) {
@@ -185,7 +189,10 @@ export default function StudioPage() {
         link_dist_px: targetMode === "parking_fixed" ? null : 60,
         track_buffer_sec: 2.5,
         conf: 0.15,
-        imgsz: 864,
+        imgsz: 960,
+        confirm_warn_sec: 5.0,
+        confirm_park_sec: 15.0,
+        stationary_only: true,
       }));
     } catch (err: any) {
       if (err instanceof ApiRequestError) {
@@ -240,10 +247,13 @@ export default function StudioPage() {
       ...prev,
       mode: newMode,
       confirm_sec: newMode === "parking_fixed" ? 1.0 : 2.0,
+      confirm_warn_sec: prev.confirm_warn_sec ?? 5.0,
+      confirm_park_sec: prev.confirm_park_sec ?? 15.0,
+      stationary_only: prev.stationary_only ?? true,
       link_dist_px: newMode === "parking_fixed" ? null : (prev.link_dist_px ?? 60),
       track_buffer_sec: newMode === "parking_fixed" ? prev.track_buffer_sec : 2.5,
       conf: prev.conf ?? 0.15,
-      imgsz: prev.imgsz ?? 864,
+      imgsz: newMode === "parking_dynamic" ? 1280 : 960,
     }));
   };
 
@@ -308,6 +318,9 @@ export default function StudioPage() {
         link_dist_px: params.link_dist_px,
         conf: params.conf,
         imgsz: params.imgsz,
+        confirm_warn_sec: params.confirm_warn_sec,
+        confirm_park_sec: params.confirm_park_sec,
+        stationary_only: params.stationary_only,
       };
 
       const streamRes = await startStream(streamReq);
@@ -713,6 +726,9 @@ export default function StudioPage() {
                       ? getStreamEventsCsvUrl(activeStream.stream_id)
                       : undefined
                   }
+                  mode={mode}
+                  confirmWarnSec={params.confirm_warn_sec}
+                  confirmParkSec={params.confirm_park_sec}
                 />
               ) : activeResult ? (
                 <AnnotatedVideoPlayer
@@ -721,6 +737,8 @@ export default function StudioPage() {
                   durationSec={activeResult.summary.seconds}
                   fps={activeJob.native_fps}
                   mode={activeResult.mode}
+                  confirmWarnSec={params.confirm_warn_sec}
+                  confirmParkSec={params.confirm_park_sec}
                 />
               ) : null}
 

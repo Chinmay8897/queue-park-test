@@ -2,6 +2,7 @@
 
 import React, { useRef } from "react";
 import { Film, Download, CheckCircle2, Clock, Zap } from "lucide-react";
+import { ParkingStatusLegend } from "@/components/ParkingStatusLegend";
 
 interface AnnotatedVideoPlayerProps {
   videoUrl: string;
@@ -9,6 +10,8 @@ interface AnnotatedVideoPlayerProps {
   durationSec?: number | null;
   fps?: number | null;
   mode: string;
+  confirmWarnSec?: number;
+  confirmParkSec?: number;
 }
 
 export function AnnotatedVideoPlayer({
@@ -17,6 +20,8 @@ export function AnnotatedVideoPlayer({
   durationSec,
   fps,
   mode,
+  confirmWarnSec = 5,
+  confirmParkSec = 15,
 }: AnnotatedVideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
 
@@ -80,6 +85,13 @@ export function AnnotatedVideoPlayer({
           Mode: {mode.replace("_", " ")}
         </span>
       </div>
+
+      {mode === "parking_dynamic" && (
+        <ParkingStatusLegend
+          confirmWarnSec={confirmWarnSec}
+          confirmParkSec={confirmParkSec}
+        />
+      )}
     </div>
   );
 }

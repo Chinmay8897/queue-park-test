@@ -391,7 +391,7 @@ export function VideoUploader({
               )}
             </div>
             <span className="text-xs text-slate-400">
-              YOLOv11m multi-vehicle tracking with center anchor dwell engine
+              YOLOv11m vehicle tracking with 1280px ROI overlap & stationarity filter
             </span>
           </button>
         </div>

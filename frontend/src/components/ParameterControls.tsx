@@ -2,7 +2,9 @@
 
 import React from "react";
 import { Sliders, Sparkles, Play, Loader2, Info, Radio } from "lucide-react";
+import { ParkingStatusLegend } from "@/components/ParkingStatusLegend";
 import {
+  InferenceImageSize,
   ProcessRequest,
   ProcessingExecutionMode,
   SourceInputType,
@@ -38,9 +40,18 @@ export function ParameterControls({
       track_buffer_sec: mode === "parking_fixed" ? 1.0 : 2.5,
       window_sec: 60.0,
       conf: 0.15,
-      imgsz: 864,
+      imgsz: mode === "parking_dynamic" ? 1280 : 960,
+      confirm_warn_sec: 5.0,
+      confirm_park_sec: 15.0,
+      stationary_only: true,
     }));
   };
+
+  const warnSec = params.confirm_warn_sec ?? 5.0;
+  const parkSec = params.confirm_park_sec ?? 15.0;
+  const imgszOptions: InferenceImageSize[] =
+    mode === "parking_dynamic" ? [960, 1280] : [640, 960, 1280];
+  const currentImgsz = params.imgsz ?? (mode === "parking_dynamic" ? 1280 : 960);
 
   return (
     <div className="space-y-6 rounded-2xl border border-slate-800 bg-slate-900/80 p-6 shadow-xl backdrop-blur-md">
@@ -63,34 +74,110 @@ export function ParameterControls({
         </button>
       </div>
 
+      {/* Color Legend (Dynamic Parking) */}
+      {mode === "parking_dynamic" && (
+        <ParkingStatusLegend confirmWarnSec={warnSec} confirmParkSec={parkSec} />
+      )}
+
       {/* Sliders Grid */}
       <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
-        {/* Confirm Sec */}
-        <div className="space-y-2 rounded-xl border border-slate-800/80 bg-slate-950/40 p-4">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-slate-300">
-              Confirm Time ({params.confirm_sec.toFixed(1)}s)
-            </span>
-            <span className="text-slate-500">confirm_sec</span>
+        {/* Confirm Sec (Queue & Fixed Parking) */}
+        {mode !== "parking_dynamic" && (
+          <div className="space-y-2 rounded-xl border border-slate-800/80 bg-slate-950/40 p-4">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-slate-300">
+                Confirm Time ({params.confirm_sec.toFixed(1)}s)
+              </span>
+              <span className="text-slate-500">confirm_sec</span>
+            </div>
+            <input
+              type="range"
+              min="0"
+              max="10"
+              step="0.5"
+              value={params.confirm_sec}
+              onChange={(e) =>
+                onChangeParams((prev) => ({
+                  ...prev,
+                  confirm_sec: parseFloat(e.target.value),
+                }))
+              }
+              className="h-2 w-full cursor-pointer accent-teal-400"
+            />
+            <p className="text-[11px] text-slate-400">
+              Observation time before an occupant is confirmed present.
+            </p>
           </div>
-          <input
-            type="range"
-            min="0"
-            max="10"
-            step="0.5"
-            value={params.confirm_sec}
-            onChange={(e) =>
-              onChangeParams((prev) => ({
-                ...prev,
-                confirm_sec: parseFloat(e.target.value),
-              }))
-            }
-            className="h-2 w-full cursor-pointer accent-teal-400"
-          />
-          <p className="text-[11px] text-slate-400">
-            Observation time before an occupant is confirmed present.
-          </p>
-        </div>
+        )}
+
+        {/* Phase A Parking: Warning & Park Confirmation + Stationary Toggle */}
+        {mode === "parking_dynamic" && (
+          <>
+            <div className="space-y-2 rounded-xl border border-slate-800/80 bg-slate-950/40 p-4">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-amber-300">
+                  Amber Confirm Start ({warnSec.toFixed(1)}s)
+                </span>
+                <span className="text-slate-500">confirm_warn_sec</span>
+              </div>
+              <input
+                type="range"
+                min="0"
+                max="30"
+                step="0.5"
+                value={warnSec}
+                onChange={(e) => {
+                  const nextWarn = parseFloat(e.target.value);
+                  onChangeParams((prev) => {
+                    const prevPark = prev.confirm_park_sec ?? 15.0;
+                    return {
+                      ...prev,
+                      confirm_warn_sec: nextWarn,
+                      confirm_park_sec:
+                        nextWarn >= prevPark ? nextWarn + 0.5 : prevPark,
+                    };
+                  });
+                }}
+                className="h-2 w-full cursor-pointer accent-amber-400"
+              />
+              <p className="text-[11px] text-slate-400">
+                Stationary pause duration before bounding box turns Amber (Confirming).
+              </p>
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-slate-800/80 bg-slate-950/40 p-4">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-emerald-300">
+                  Parked Confirm ({parkSec.toFixed(1)}s)
+                </span>
+                <span className="text-slate-500">confirm_park_sec</span>
+              </div>
+              <input
+                type="range"
+                min="1"
+                max="60"
+                step="0.5"
+                value={parkSec}
+                onChange={(e) => {
+                  const nextPark = parseFloat(e.target.value);
+                  onChangeParams((prev) => {
+                    const prevWarn = prev.confirm_warn_sec ?? 5.0;
+                    return {
+                      ...prev,
+                      confirm_park_sec: nextPark,
+                      confirm_warn_sec:
+                        prevWarn >= nextPark ? Math.max(0, nextPark - 0.5) : prevWarn,
+                    };
+                  });
+                }}
+                className="h-2 w-full cursor-pointer accent-emerald-400"
+              />
+              <p className="text-[11px] text-slate-400">
+                Stationary duration to confirm Parked (Green) and backdate arrival.
+              </p>
+            </div>
+          </>
+        )}
 
         {/* Grace Sec */}
         <div className="space-y-2 rounded-xl border border-slate-800/80 bg-slate-950/40 p-4">
@@ -146,8 +233,8 @@ export function ParameterControls({
           </p>
         </div>
 
-        {/* Track Buffer (Queue / Dynamic) */}
-        {mode !== "parking_fixed" && (
+        {/* Track Buffer (Queue Only; parking_dynamic auto-syncs 15s) */}
+        {mode === "queue" && (
           <div className="space-y-2 rounded-xl border border-slate-800/80 bg-slate-950/40 p-4">
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium text-slate-300">
@@ -171,6 +258,45 @@ export function ParameterControls({
             />
             <p className="text-[11px] text-slate-400">
               ByteTrack temporal buffer holding lost IDs across brief occlusions.
+            </p>
+          </div>
+        )}
+
+        {/* Stationary Vehicles Only Toggle (Dynamic Parking) */}
+        {mode === "parking_dynamic" && (
+          <div className="flex flex-col justify-between space-y-2 rounded-xl border border-slate-800/80 bg-slate-950/40 p-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <span className="text-xs font-medium text-slate-200">
+                  Stationary Vehicles Only
+                </span>
+                <div className="text-[10px] text-slate-500">stationary_only</div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={params.stationary_only ?? true}
+                onClick={() =>
+                  onChangeParams((prev) => ({
+                    ...prev,
+                    stationary_only: !(prev.stationary_only ?? true),
+                  }))
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+                  params.stationary_only ?? true
+                    ? "border-teal-400 bg-teal-500/80"
+                    : "border-slate-700 bg-slate-800"
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                    params.stationary_only ?? true ? "translate-x-6" : "translate-x-1"
+                  }`}
+                />
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Filters moving aisle vehicles via scale-normalized hysteresis before dwell counting.
             </p>
           </div>
         )}
@@ -284,26 +410,35 @@ export function ParameterControls({
           <div className="space-y-2 rounded-xl border border-slate-800/80 bg-slate-950/40 p-4">
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium text-slate-300">
-                Inference Size ({params.imgsz ?? 864}px)
+                Inference Size ({currentImgsz}px)
               </span>
               <span className="text-slate-500">imgsz</span>
             </div>
-            <input
-              type="range"
-              min="320"
-              max="1280"
-              step="32"
-              value={params.imgsz ?? 864}
-              onChange={(e) =>
-                onChangeParams((prev) => ({
-                  ...prev,
-                  imgsz: parseInt(e.target.value),
-                }))
-              }
-              className="h-2 w-full cursor-pointer accent-teal-400"
-            />
+            <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
+              {imgszOptions.map((size) => (
+                <button
+                  key={size}
+                  type="button"
+                  onClick={() =>
+                    onChangeParams((prev) => ({
+                      ...prev,
+                      imgsz: size,
+                    }))
+                  }
+                  className={`flex-1 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                    currentImgsz === size
+                      ? "border-teal-400 bg-teal-500/20 text-teal-200"
+                      : "border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                  }`}
+                >
+                  {size}px
+                </button>
+              ))}
+            </div>
             <p className="text-[11px] text-slate-400">
-              Native/higher resolution prevents downsampling of small distant parked cars.
+              {mode === "parking_dynamic"
+                ? "1280px default captures distant stalls without small-car feature loss."
+                : "Higher resolution prevents downsampling of distant subjects."}
             </p>
           </div>
         )}

@@ -10,6 +10,8 @@ import {
   CheckCircle2,
   Download,
 } from "lucide-react";
+import { ParkingStatusLegend } from "@/components/ParkingStatusLegend";
+import { VisionMode } from "@/lib/types";
 
 interface LiveStreamPlayerProps {
   streamId: string;
@@ -22,6 +24,9 @@ interface LiveStreamPlayerProps {
   isStopping?: boolean;
   isStopped?: boolean;
   eventsCsvUrl?: string;
+  mode?: VisionMode;
+  confirmWarnSec?: number;
+  confirmParkSec?: number;
 }
 
 export function LiveStreamPlayer({
@@ -35,6 +40,9 @@ export function LiveStreamPlayer({
   isStopping = false,
   isStopped = false,
   eventsCsvUrl,
+  mode,
+  confirmWarnSec = 5,
+  confirmParkSec = 15,
 }: LiveStreamPlayerProps) {
   const [hasError, setHasError] = useState(false);
 
@@ -191,7 +199,7 @@ export function LiveStreamPlayer({
         )}
       </div>
 
-      <div className="flex items-center justify-between text-xs text-slate-400">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
         <span>
           {isStopped
             ? "Stream processing concluded. Metrics and ledger finalized."
@@ -201,6 +209,13 @@ export function LiveStreamPlayer({
           Stream ID: {streamId}
         </span>
       </div>
+
+      {mode === "parking_dynamic" && (
+        <ParkingStatusLegend
+          confirmWarnSec={confirmWarnSec}
+          confirmParkSec={confirmParkSec}
+        />
+      )}
     </div>
   );
 }

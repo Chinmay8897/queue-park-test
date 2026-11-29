@@ -1,9 +1,9 @@
 """Pydantic v2 schemas for live RTSP CCTV streams and video streaming."""
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.schemas.job import SummaryMetrics
+from app.schemas.job import SummaryMetrics, validate_parking_tracking_fields
 
 
 class StreamSnapshotRequest(BaseModel):
@@ -41,8 +41,15 @@ class StreamStartRequest(BaseModel):
     track_buffer_sec: float = Field(default=2.5, ge=0.0)
     window_sec: float = Field(default=60.0, gt=0.0)
     conf: float = Field(default=0.15, ge=0.0, le=1.0)
-    imgsz: int = Field(default=864, ge=320)
+    imgsz: Literal[640, 960, 1280] = 960
+    confirm_warn_sec: float = 5.0
+    confirm_park_sec: float = 15.0
+    stationary_only: bool = True
     target_fps: float | None = None
+
+    @model_validator(mode="after")
+    def _validate_parking_thresholds(self) -> "StreamStartRequest":
+        return validate_parking_tracking_fields(self)
 
 
 class StreamStartResponse(BaseModel):

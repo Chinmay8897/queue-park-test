@@ -1,7 +1,23 @@
 """Pydantic v2 schemas for queue and parking analytics jobs."""
-from typing import Literal
+import math
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+def validate_parking_tracking_fields(req: Any) -> Any:
+    """Enforce Phase A parking threshold bounds and mode-specific default imgsz."""
+    if not (
+        math.isfinite(req.confirm_warn_sec)
+        and math.isfinite(req.confirm_park_sec)
+        and 0.0 <= req.confirm_warn_sec < req.confirm_park_sec
+    ):
+        raise ValueError(
+            "confirm_warn_sec must satisfy 0.0 <= confirm_warn_sec < confirm_park_sec"
+        )
+    if "imgsz" not in req.model_fields_set and req.mode == "parking_dynamic":
+        req.imgsz = 1280
+    return req
 
 
 class PresetItem(BaseModel):
@@ -40,7 +56,14 @@ class ProcessRequest(BaseModel):
     track_buffer_sec: float = Field(default=2.5, ge=0.0)
     window_sec: float = Field(default=60.0, gt=0.0)
     conf: float = Field(default=0.15, ge=0.0, le=1.0)
-    imgsz: int = Field(default=864, ge=320)
+    imgsz: Literal[640, 960, 1280] = 960
+    confirm_warn_sec: float = 5.0
+    confirm_park_sec: float = 15.0
+    stationary_only: bool = True
+
+    @model_validator(mode="after")
+    def _validate_parking_thresholds(self) -> "ProcessRequest":
+        return validate_parking_tracking_fields(self)
 
 
 class SummaryMetrics(BaseModel):
