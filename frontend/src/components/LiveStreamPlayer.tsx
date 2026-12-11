@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Square,
   Loader2,
@@ -45,6 +45,10 @@ export function LiveStreamPlayer({
   confirmParkSec = 15,
 }: LiveStreamPlayerProps) {
   const [hasError, setHasError] = useState(false);
+
+  useEffect(() => {
+    setHasError(false);
+  }, [mjpegUrl]);
 
   const formatTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60);

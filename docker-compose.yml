@@ -1,0 +1,130 @@
+x-logging: &default_logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  caddy:
+    image: caddy:2.9.1-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    networks:
+      - edge_net
+      - app_net
+    security_opt:
+      - no-new-privileges:true
+    logging: *default_logging
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api}
+        NEXT_PUBLIC_API_TOKEN: ${NEXT_PUBLIC_API_TOKEN:-}
+        BACKEND_INTERNAL_URL: http://backend:8000
+    restart: unless-stopped
+    expose:
+      - "3000"
+    environment:
+      NODE_ENV: production
+      BACKEND_INTERNAL_URL: http://backend:8000
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - app_net
+    security_opt:
+      - no-new-privileges:true
+    logging: *default_logging
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-ultralytics/ultralytics:8.4.227}
+    restart: unless-stopped
+    ipc: host
+    expose:
+      - "8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: "8000"
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost,https://localhost,https://${DOMAIN:-localhost},http://localhost:3000}
+      AUTH_ENABLED: ${AUTH_ENABLED:-false}
+      API_ACCESS_TOKEN: ${API_ACCESS_TOKEN:-}
+      CAMERA_ENCRYPTION_KEY: ${CAMERA_ENCRYPTION_KEY:-}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}
+      WORKSPACE_TTL_HOURS: ${WORKSPACE_TTL_HOURS:-24}
+      DB_PATH: /app/backend/data/studio.db
+      ENABLE_TENSORRT: ${ENABLE_TENSORRT:-false}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - models:/app/models
+      - data:/app/backend/data
+      - workspace:/app/backend/workspace
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities:
+                - gpu
+    networks:
+      - app_net
+      - media_net
+    security_opt:
+      - no-new-privileges:true
+    logging: *default_logging
+
+  mediamtx:
+    image: bluenviron/mediamtx:1.22.1
+    restart: unless-stopped
+    expose:
+      - "8554"
+    volumes:
+      - ./deploy/mediamtx.yml:/mediamtx.yml:ro
+    networks:
+      - media_net
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging: *default_logging
+
+networks:
+  edge_net:
+    driver: bridge
+  app_net:
+    driver: bridge
+  media_net:
+    driver: bridge
+    internal: true
+
+volumes:
+  models:
+  data:
+  workspace:
+  caddy_data:
+  caddy_config:

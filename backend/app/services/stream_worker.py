@@ -17,6 +17,7 @@ from app.config import settings
 from app.errors import InferenceExecutionError, NotFoundError
 from app.schemas.job import SummaryMetrics
 from app.schemas.stream import LiveTelemetryPacket, StreamStartRequest
+from app.services.camera_store import camera_store
 from app.services.frame_source import BaseFrameSource
 from app.services.tracking_helpers import (
     build_roi_mask,
@@ -172,26 +173,46 @@ class StreamWorker(threading.Thread):
         )
 
     def stop(self) -> None:
-        """Signal the worker thread to stop and wait for it."""
+        """Signal the worker thread to stop, allow finalization, and release capture."""
         self._stop_event.set()
+        if hasattr(self.source, "_stop_event"):
+            self.source._stop_event.set()
+        if hasattr(self.source, "_cond"):
+            with self.source._cond:
+                self.source._cond.notify_all()
         if self.is_alive() and threading.current_thread() != self:
-            self.join(timeout=5.0)
+            self.join(timeout=10.0)
         self.source.release()
 
     def run(self) -> None:
-        logger.info("Starting stream worker %s in mode %s", self.stream_id, self.req.mode)
+        logger.info(
+            "Starting stream worker",
+            extra={"stream_id": self.stream_id, "mode": self.req.mode},
+        )
         try:
             if self.req.mode == "parking_fixed":
                 self._run_parking_fixed()
             else:
                 self._run_tracking()
         except Exception as exc:
-            logger.exception("Error in stream worker %s: %s", self.stream_id, exc)
+            logger.exception(
+                "Error in stream worker: %s",
+                exc,
+                extra={"stream_id": self.stream_id, "mode": self.req.mode},
+            )
             self._status = "error"
         finally:
             self._is_running = False
             self.source.release()
-            logger.info("Stream worker %s stopped.", self.stream_id)
+            logger.info(
+                "Stream worker stopped",
+                extra={
+                    "stream_id": self.stream_id,
+                    "mode": self.req.mode,
+                    "frames_processed": self._frames_processed,
+                    "reconnect_count": getattr(self.source, "reconnect_count", 0),
+                },
+            )
 
     def _flush_events_to_disk(self, events: list[dict]) -> None:
         """Append completed/censored events to CSV on disk."""
@@ -267,6 +288,21 @@ class StreamWorker(threading.Thread):
             json.dump(clean_summary, f, indent=2)
 
         self._summary = SummaryMetrics(**clean_summary)
+        try:
+            camera_store.save_telemetry_summary(
+                run_id=self.stream_id,
+                run_type="stream",
+                mode=self.req.mode,
+                frames_processed=self._frames_processed,
+                total_seconds=round(t_end, 2),
+                summary=clean_summary,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to persist stream telemetry summary: %s",
+                exc,
+                extra={"stream_id": self.stream_id},
+            )
         return self._summary
 
     def _run_parking_fixed(self) -> None:
@@ -337,6 +373,7 @@ class StreamWorker(threading.Thread):
         departures_deque: deque[float] = deque()
         recent_events_deque: deque[dict] = deque(maxlen=10)
         frame_times: deque[float] = deque(maxlen=30)
+        frame_proc_times_ms: deque[float] = deque(maxlen=100)
 
         prev_confirmed_ids: set[int] = set()
         flushed_completed_total = 0
@@ -345,163 +382,185 @@ class StreamWorker(threading.Thread):
         last_jpeg_encode = 0.0
         window_sec = self.req.window_sec
 
-        while not self._stop_event.is_set():
-            ok, frame, t = self.source.read()
-            if not ok or frame is None:
-                if not self.source.is_alive:
-                    break
-                time.sleep(0.01)
-                continue
+        try:
+            while not self._stop_event.is_set():
+                ok, frame, t = self.source.read()
+                if not ok or frame is None:
+                    if not self.source.is_alive:
+                        break
+                    time.sleep(0.01)
+                    continue
 
-            wall_now = time.time()
-            frame_times.append(wall_now)
-            self._frames_processed += 1
-            self._total_seconds = t
+                proc_start = time.perf_counter()
+                wall_now = time.time()
+                frame_times.append(wall_now)
+                self._frames_processed += 1
+                self._total_seconds = t
 
-            flags = detect_flags(frame)
-            eng.update(t, {b: None for b, f in enumerate(flags) if f})
-            state = {k for k, e in eng.live.items() if e["ok"]}
+                flags = detect_flags(frame)
+                eng.update(t, {b: None for b, f in enumerate(flags) if f})
+                state = {k for k, e in eng.live.items() if e["ok"]}
 
-            # Detect new arrivals
-            new_confirmed = state - prev_confirmed_ids
-            for k in new_confirmed:
-                if not eng.live[k]["initial"]:
-                    arrivals_deque.append(t)
-            prev_confirmed_ids = state
+                # Detect new arrivals
+                new_confirmed = state - prev_confirmed_ids
+                for k in new_confirmed:
+                    if not eng.live[k]["initial"]:
+                        arrivals_deque.append(t)
+                prev_confirmed_ids = state
 
-            # Detect new completed departures in eng.events
-            if len(eng.events) > 0:
-                for e in eng.events:
-                    departures_deque.append(e["t_depart"])
-                    recent_events_deque.append(
-                        {
-                            "id": e["id"],
-                            "t_arrive": round(e["t_arrive"], 2),
-                            "t_depart": round(e["t_depart"], 2),
-                            "dwell_sec": round(e["t_depart"] - e["t_arrive"], 2),
-                            "type": "departure",
-                        }
+                # Detect new completed departures in eng.events
+                if len(eng.events) > 0:
+                    for e in eng.events:
+                        departures_deque.append(e["t_depart"])
+                        recent_events_deque.append(
+                            {
+                                "id": e["id"],
+                                "t_arrive": round(e["t_arrive"], 2),
+                                "t_depart": round(e["t_depart"], 2),
+                                "dwell_sec": round(e["t_depart"] - e["t_arrive"], 2),
+                                "type": "departure",
+                            }
+                        )
+
+                # Periodic disk flush of completed events every 60s
+                if t - last_flush_t >= 60.0:
+                    self._flush_events_to_disk(eng.events)
+                    flushed_completed_total += len(eng.events)
+                    eng.events.clear()
+                    last_flush_t = t
+
+                # Draw annotations on frame
+                for b, (x1, y1, x2, y2) in enumerate(bx):
+                    is_occupied = b in state
+                    color = (0, 0, 255) if is_occupied else (0, 255, 0)
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                    if is_occupied:
+                        dwell_s = t - eng.live[b]["t0"]
+                        label = f"#{b} {dwell_s:.0f}s"
+                    else:
+                        label = f"#{b}"
+                    cv2.putText(
+                        frame,
+                        label,
+                        (x1 + 3, y1 + 18),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45,
+                        (255, 255, 255),
+                        1,
                     )
 
-            # Periodic disk flush of completed events every 60s
-            if t - last_flush_t >= 60.0:
-                self._flush_events_to_disk(eng.events)
-                flushed_completed_total += len(eng.events)
-                eng.events.clear()
-                last_flush_t = t
-
-            # Draw annotations on frame
-            for b, (x1, y1, x2, y2) in enumerate(bx):
-                is_occupied = b in state
-                color = (0, 0, 255) if is_occupied else (0, 255, 0)
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                if is_occupied:
-                    dwell_s = t - eng.live[b]["t0"]
-                    label = f"#{b} {dwell_s:.0f}s"
-                else:
-                    label = f"#{b}"
+                # Top HUD bar
+                occ = len(state)
+                cv2.rectangle(frame, (15, 10), (560, 50), (20, 20, 20), cv2.FILLED)
+                hud = f"Occupied {occ}  Available {len(bx) - occ}  ({100 * occ / len(bx):.1f}%)"
                 cv2.putText(
                     frame,
-                    label,
-                    (x1 + 3, y1 + 18),
+                    hud,
+                    (25, 38),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45,
-                    (255, 255, 255),
-                    1,
+                    0.8,
+                    (0, 255, 180),
+                    2,
                 )
 
-            # Top HUD bar
-            occ = len(state)
-            cv2.rectangle(frame, (15, 10), (560, 50), (20, 20, 20), cv2.FILLED)
-            hud = f"Occupied {occ}  Available {len(bx) - occ}  ({100 * occ / len(bx):.1f}%)"
-            cv2.putText(
-                frame,
-                hud,
-                (25, 38),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.8,
-                (0, 255, 180),
-                2,
-            )
+                # Encode annotated frame as JPEG (rate-limited to 30 fps to minimize CPU overhead)
+                if wall_now - last_jpeg_encode >= 0.033 or self._stop_event.is_set():
+                    encode_ok, jpeg = cv2.imencode(
+                        ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+                    )
+                    if encode_ok:
+                        with self._frame_lock:
+                            self._latest_jpeg = jpeg.tobytes()
+                    last_jpeg_encode = wall_now
 
-            # Encode annotated frame as JPEG (rate-limited to 30 fps to minimize CPU overhead)
-            if wall_now - last_jpeg_encode >= 0.033 or self._stop_event.is_set():
-                encode_ok, jpeg = cv2.imencode(
-                    ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
-                )
-                if encode_ok:
-                    with self._frame_lock:
-                        self._latest_jpeg = jpeg.tobytes()
-                last_jpeg_encode = wall_now
+                frame_proc_times_ms.append((time.perf_counter() - proc_start) * 1000.0)
 
-            # Emit telemetry packet at least once per second (or on final frame)
-            if wall_now - last_telemetry_emit_wall >= 0.95 or self._stop_event.is_set():
-                while arrivals_deque and arrivals_deque[0] < t - window_sec:
-                    arrivals_deque.popleft()
-                while departures_deque and departures_deque[0] < t - window_sec:
-                    departures_deque.popleft()
+                # Emit telemetry packet at least once per second (or on final frame)
+                if wall_now - last_telemetry_emit_wall >= 0.95 or self._stop_event.is_set():
+                    while arrivals_deque and arrivals_deque[0] < t - window_sec:
+                        arrivals_deque.popleft()
+                    while departures_deque and departures_deque[0] < t - window_sec:
+                        departures_deque.popleft()
 
-                t0_eng = eng.t0 if eng.t0 is not None else 0.0
-                if t - t0_eng >= window_sec:
-                    arr_rate = round(len(arrivals_deque) * (60.0 / window_sec), 2)
-                    dep_rate = round(len(departures_deque) * (60.0 / window_sec), 2)
-                else:
-                    arr_rate = None
-                    dep_rate = None
+                    t0_eng = eng.t0 if eng.t0 is not None else 0.0
+                    if t - t0_eng >= window_sec:
+                        arr_rate = round(len(arrivals_deque) * (60.0 / window_sec), 2)
+                        dep_rate = round(len(departures_deque) * (60.0 / window_sec), 2)
+                    else:
+                        arr_rate = None
+                        dep_rate = None
 
-                confirmed_waits = [t - e["t0"] for e in eng.live.values() if e["ok"]]
-                avg_wait = (
-                    round(float(np.mean(confirmed_waits)), 1)
-                    if confirmed_waits
-                    else 0.0
-                )
-                fps_actual = (
-                    round((len(frame_times) - 1) / (frame_times[-1] - frame_times[0]), 1)
-                    if len(frame_times) >= 2
-                    else self.source.fps
-                )
+                    confirmed_waits = [t - e["t0"] for e in eng.live.values() if e["ok"]]
+                    avg_wait = (
+                        round(float(np.mean(confirmed_waits)), 1)
+                        if confirmed_waits
+                        else 0.0
+                    )
+                    fps_actual = (
+                        round((len(frame_times) - 1) / (frame_times[-1] - frame_times[0]), 1)
+                        if len(frame_times) >= 2
+                        else self.source.fps
+                    )
+                    p95_ms = (
+                        round(float(np.percentile(frame_proc_times_ms, 95)), 2)
+                        if frame_proc_times_ms
+                        else 0.0
+                    )
+                    reconnect_count = getattr(self.source, "reconnect_count", 0)
+                    logger.info(
+                        "Stream telemetry heartbeat",
+                        extra={
+                            "stream_id": self.stream_id,
+                            "mode": self.req.mode,
+                            "p95_ms": p95_ms,
+                            "reconnect_count": reconnect_count,
+                            "fps_actual": fps_actual,
+                            "frames_processed": self._frames_processed,
+                        },
+                    )
 
-                packet = LiveTelemetryPacket(
-                    t_sec=round(t, 2),
-                    progress_pct=(
-                        round(self.source.progress_pct, 1)
-                        if self.source.progress_pct is not None
-                        else None
-                    ),
-                    fps_actual=fps_actual,
-                    active_count=occ,
-                    avg_active_wait_sec=avg_wait,
-                    arrivals_per_min=arr_rate,
-                    departures_per_min=dep_rate,
-                    occupied_spaces=occ,
-                    available_spaces=len(bx) - occ,
-                    occupancy_pct=round(100.0 * occ / len(bx), 2) if len(bx) > 0 else 0.0,
-                    completed_total=flushed_completed_total + len(eng.events),
-                    recent_events=list(recent_events_deque),
-                )
-                with self._telemetry_lock:
-                    self._latest_telemetry = packet
-                last_telemetry_emit_wall = wall_now
+                    packet = LiveTelemetryPacket(
+                        t_sec=round(t, 2),
+                        progress_pct=(
+                            round(self.source.progress_pct, 1)
+                            if self.source.progress_pct is not None
+                            else None
+                        ),
+                        fps_actual=fps_actual,
+                        active_count=occ,
+                        avg_active_wait_sec=avg_wait,
+                        arrivals_per_min=arr_rate,
+                        departures_per_min=dep_rate,
+                        occupied_spaces=occ,
+                        available_spaces=len(bx) - occ,
+                        occupancy_pct=round(100.0 * occ / len(bx), 2) if len(bx) > 0 else 0.0,
+                        completed_total=flushed_completed_total + len(eng.events),
+                        recent_events=list(recent_events_deque),
+                    )
+                    with self._telemetry_lock:
+                        self._latest_telemetry = packet
+                    last_telemetry_emit_wall = wall_now
+        finally:
+            # Finalize DwellEngine and flush final stays even on SIGTERM/stop
+            final_events = eng.finish()
+            self._flush_events_to_disk(final_events)
+            eng.events.clear()
 
-        # Finalize DwellEngine
-        final_events = eng.finish()
-        self._flush_events_to_disk(final_events)
-        eng.events.clear()
-
-        self._build_final_summary(t_end=self._total_seconds)
-        self._status = "stopped"
+            self._build_final_summary(t_end=self._total_seconds)
+            self._status = "stopped"
 
     def _run_tracking(self) -> None:
         """Tracking pipeline for Pedestrian Queue or Dynamic Vehicle Parking."""
-        if not settings.yolo_model_path.is_file():
+        model_path = settings.get_yolo_model_path(self.req.imgsz)
+        if not model_path.is_file():
             raise InferenceExecutionError(
-                f"YOLO weights not found: {settings.yolo_model_path}"
+                f"YOLO weights not found: {model_path}"
             )
 
         from ultralytics import YOLO
 
         try:
-            model = YOLO(str(settings.yolo_model_path))
+            model = YOLO(str(model_path))
         except Exception as exc:
             raise InferenceExecutionError(f"Failed to load YOLO model: {exc}") from exc
 
@@ -561,6 +620,7 @@ class StreamWorker(threading.Thread):
         departures_deque: deque[float] = deque()
         recent_events_deque: deque[dict] = deque(maxlen=10)
         frame_times: deque[float] = deque(maxlen=30)
+        frame_proc_times_ms: deque[float] = deque(maxlen=100)
 
         prev_confirmed_ids: set[int] = set()
         flushed_completed_total = 0
@@ -569,153 +629,174 @@ class StreamWorker(threading.Thread):
         last_jpeg_encode = 0.0
         window_sec = self.req.window_sec
 
-        while not self._stop_event.is_set():
-            ok, frame, t = self.source.read()
-            if not ok or frame is None:
-                if not self.source.is_alive:
-                    break
-                time.sleep(0.01)
-                continue
+        try:
+            while not self._stop_event.is_set():
+                ok, frame, t = self.source.read()
+                if not ok or frame is None:
+                    if not self.source.is_alive:
+                        break
+                    time.sleep(0.01)
+                    continue
 
-            wall_now = time.time()
-            frame_times.append(wall_now)
-            self._frames_processed += 1
-            self._total_seconds = t
+                proc_start = time.perf_counter()
+                wall_now = time.time()
+                frame_times.append(wall_now)
+                self._frames_processed += 1
+                self._total_seconds = t
 
-            results = run_yolo_track(
-                model=model,
-                frame=frame,
-                target_classes=target_classes,
-                tracker_cfg_path=tracker_cfg_path,
-                req=self.req,
-                mode=self.req.mode,
-            )
+                results = run_yolo_track(
+                    model=model,
+                    frame=frame,
+                    target_classes=target_classes,
+                    tracker_cfg_path=tracker_cfg_path,
+                    req=self.req,
+                    mode=self.req.mode,
+                )
 
-            roi_obs, raw_tracks, active_boxes = extract_roi_tracks(
-                boxes_obj=results.boxes,
-                poly=poly,
-                mode=self.req.mode,
-                roi_mask=roi_mask,
-                width=width,
-                height=height,
-            )
+                roi_obs, raw_tracks, active_boxes = extract_roi_tracks(
+                    boxes_obj=results.boxes,
+                    poly=poly,
+                    mode=self.req.mode,
+                    roi_mask=roi_mask,
+                    width=width,
+                    height=height,
+                )
 
-            if self.req.mode == "parking_dynamic" and stationarity_filter is not None:
-                stationary_obs, track_info = stationarity_filter.update(t, raw_tracks)
-                obs = stationary_obs if self.req.stationary_only else roi_obs
-            else:
-                track_info = {}
-                obs = roi_obs
+                if self.req.mode == "parking_dynamic" and stationarity_filter is not None:
+                    stationary_obs, track_info = stationarity_filter.update(t, raw_tracks)
+                    obs = stationary_obs if self.req.stationary_only else roi_obs
+                else:
+                    track_info = {}
+                    obs = roi_obs
 
-            eng.update(t, obs)
-            curr_confirmed = {k for k, e in eng.live.items() if e["ok"]}
+                eng.update(t, obs)
+                curr_confirmed = {k for k, e in eng.live.items() if e["ok"]}
 
-            # Detect new arrivals
-            new_confirmed = curr_confirmed - prev_confirmed_ids
-            for k in new_confirmed:
-                if not eng.live[k]["initial"]:
-                    arrivals_deque.append(t)
-            prev_confirmed_ids = curr_confirmed
+                # Detect new arrivals
+                new_confirmed = curr_confirmed - prev_confirmed_ids
+                for k in new_confirmed:
+                    if not eng.live[k]["initial"]:
+                        arrivals_deque.append(t)
+                prev_confirmed_ids = curr_confirmed
 
-            # Detect new completed departures in eng.events
-            if len(eng.events) > 0:
-                for e in eng.events:
-                    departures_deque.append(e["t_depart"])
-                    recent_events_deque.append(
-                        {
-                            "id": e["id"],
-                            "t_arrive": round(e["t_arrive"], 2),
-                            "t_depart": round(e["t_depart"], 2),
-                            "dwell_sec": round(e["t_depart"] - e["t_arrive"], 2),
-                            "type": "departure",
-                        }
+                # Detect new completed departures in eng.events
+                if len(eng.events) > 0:
+                    for e in eng.events:
+                        departures_deque.append(e["t_depart"])
+                        recent_events_deque.append(
+                            {
+                                "id": e["id"],
+                                "t_arrive": round(e["t_arrive"], 2),
+                                "t_depart": round(e["t_depart"], 2),
+                                "dwell_sec": round(e["t_depart"] - e["t_arrive"], 2),
+                                "type": "departure",
+                            }
+                        )
+
+                # Periodic disk flush of completed events every 60s
+                if t - last_flush_t >= 60.0:
+                    self._flush_events_to_disk(eng.events)
+                    flushed_completed_total += len(eng.events)
+                    eng.events.clear()
+                    last_flush_t = t
+
+                draw_tracking_annotations(
+                    frame=frame,
+                    poly=poly,
+                    active_boxes=active_boxes,
+                    eng=eng,
+                    track_info=track_info,
+                    t=t,
+                    req=self.req,
+                    mode=self.req.mode,
+                )
+
+                confirmed_waits = [t - e["t0"] for e in eng.live.values() if e["ok"]]
+
+                # Encode annotated frame as JPEG (rate-limited to 30 fps to minimize CPU overhead)
+                if wall_now - last_jpeg_encode >= 0.033 or self._stop_event.is_set():
+                    encode_ok, jpeg = cv2.imencode(
+                        ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+                    )
+                    if encode_ok:
+                        with self._frame_lock:
+                            self._latest_jpeg = jpeg.tobytes()
+                    last_jpeg_encode = wall_now
+
+                frame_proc_times_ms.append((time.perf_counter() - proc_start) * 1000.0)
+
+                # Emit telemetry packet at least once per second (or on final frame)
+                if wall_now - last_telemetry_emit_wall >= 0.95 or self._stop_event.is_set():
+                    while arrivals_deque and arrivals_deque[0] < t - window_sec:
+                        arrivals_deque.popleft()
+                    while departures_deque and departures_deque[0] < t - window_sec:
+                        departures_deque.popleft()
+
+                    t0_eng = eng.t0 if eng.t0 is not None else 0.0
+                    if t - t0_eng >= window_sec:
+                        arr_rate = round(len(arrivals_deque) * (60.0 / window_sec), 2)
+                        dep_rate = round(len(departures_deque) * (60.0 / window_sec), 2)
+                    else:
+                        arr_rate = None
+                        dep_rate = None
+
+                    avg_wait = (
+                        round(float(np.mean(confirmed_waits)), 1)
+                        if confirmed_waits
+                        else 0.0
+                    )
+                    fps_actual = (
+                        round((len(frame_times) - 1) / (frame_times[-1] - frame_times[0]), 1)
+                        if len(frame_times) >= 2
+                        else self.source.fps
+                    )
+                    p95_ms = (
+                        round(float(np.percentile(frame_proc_times_ms, 95)), 2)
+                        if frame_proc_times_ms
+                        else 0.0
+                    )
+                    reconnect_count = getattr(self.source, "reconnect_count", 0)
+                    logger.info(
+                        "Stream telemetry heartbeat",
+                        extra={
+                            "stream_id": self.stream_id,
+                            "mode": self.req.mode,
+                            "p95_ms": p95_ms,
+                            "reconnect_count": reconnect_count,
+                            "fps_actual": fps_actual,
+                            "frames_processed": self._frames_processed,
+                        },
                     )
 
-            # Periodic disk flush of completed events every 60s
-            if t - last_flush_t >= 60.0:
-                self._flush_events_to_disk(eng.events)
-                flushed_completed_total += len(eng.events)
-                eng.events.clear()
-                last_flush_t = t
+                    packet = LiveTelemetryPacket(
+                        t_sec=round(t, 2),
+                        progress_pct=(
+                            round(self.source.progress_pct, 1)
+                            if self.source.progress_pct is not None
+                            else None
+                        ),
+                        fps_actual=fps_actual,
+                        active_count=len(confirmed_waits),
+                        avg_active_wait_sec=avg_wait,
+                        arrivals_per_min=arr_rate,
+                        departures_per_min=dep_rate,
+                        occupied_spaces=None,
+                        available_spaces=None,
+                        occupancy_pct=None,
+                        completed_total=flushed_completed_total + len(eng.events),
+                        recent_events=list(recent_events_deque),
+                    )
+                    with self._telemetry_lock:
+                        self._latest_telemetry = packet
+                    last_telemetry_emit_wall = wall_now
+        finally:
+            # Finalize DwellEngine and flush final stays even on SIGTERM/stop
+            final_events = eng.finish()
+            self._flush_events_to_disk(final_events)
+            eng.events.clear()
 
-            draw_tracking_annotations(
-                frame=frame,
-                poly=poly,
-                active_boxes=active_boxes,
-                eng=eng,
-                track_info=track_info,
-                t=t,
-                req=self.req,
-                mode=self.req.mode,
-            )
-
-            confirmed_waits = [t - e["t0"] for e in eng.live.values() if e["ok"]]
-
-            # Encode annotated frame as JPEG (rate-limited to 30 fps to minimize CPU overhead)
-            if wall_now - last_jpeg_encode >= 0.033 or self._stop_event.is_set():
-                encode_ok, jpeg = cv2.imencode(
-                    ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
-                )
-                if encode_ok:
-                    with self._frame_lock:
-                        self._latest_jpeg = jpeg.tobytes()
-                last_jpeg_encode = wall_now
-
-            # Emit telemetry packet at least once per second (or on final frame)
-            if wall_now - last_telemetry_emit_wall >= 0.95 or self._stop_event.is_set():
-                while arrivals_deque and arrivals_deque[0] < t - window_sec:
-                    arrivals_deque.popleft()
-                while departures_deque and departures_deque[0] < t - window_sec:
-                    departures_deque.popleft()
-
-                t0_eng = eng.t0 if eng.t0 is not None else 0.0
-                if t - t0_eng >= window_sec:
-                    arr_rate = round(len(arrivals_deque) * (60.0 / window_sec), 2)
-                    dep_rate = round(len(departures_deque) * (60.0 / window_sec), 2)
-                else:
-                    arr_rate = None
-                    dep_rate = None
-
-                avg_wait = (
-                    round(float(np.mean(confirmed_waits)), 1)
-                    if confirmed_waits
-                    else 0.0
-                )
-                fps_actual = (
-                    round((len(frame_times) - 1) / (frame_times[-1] - frame_times[0]), 1)
-                    if len(frame_times) >= 2
-                    else self.source.fps
-                )
-
-                packet = LiveTelemetryPacket(
-                    t_sec=round(t, 2),
-                    progress_pct=(
-                        round(self.source.progress_pct, 1)
-                        if self.source.progress_pct is not None
-                        else None
-                    ),
-                    fps_actual=fps_actual,
-                    active_count=len(confirmed_waits),
-                    avg_active_wait_sec=avg_wait,
-                    arrivals_per_min=arr_rate,
-                    departures_per_min=dep_rate,
-                    occupied_spaces=None,
-                    available_spaces=None,
-                    occupancy_pct=None,
-                    completed_total=flushed_completed_total + len(eng.events),
-                    recent_events=list(recent_events_deque),
-                )
-                with self._telemetry_lock:
-                    self._latest_telemetry = packet
-                last_telemetry_emit_wall = wall_now
-
-        # Finalize DwellEngine
-        final_events = eng.finish()
-        self._flush_events_to_disk(final_events)
-        eng.events.clear()
-
-        self._build_final_summary(t_end=self._total_seconds)
-        self._status = "stopped"
+            self._build_final_summary(t_end=self._total_seconds)
+            self._status = "stopped"
 
 
 class StreamManager:
@@ -747,6 +828,12 @@ class StreamManager:
     def get_stream(self, stream_id: str) -> StreamWorker | None:
         with self._lock:
             return self._streams.get(stream_id)
+
+    def active_stream_ids(self) -> set[str]:
+        with self._lock:
+            return {
+                sid for sid, worker in self._streams.items() if worker.is_running
+            }
 
     def stop_stream(self, stream_id: str) -> StreamWorker:
         with self._lock:

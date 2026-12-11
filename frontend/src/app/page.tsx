@@ -15,11 +15,12 @@ import { ErrorBanner } from "@/components/ErrorBanner";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { InteractiveROICanvas } from "@/components/InteractiveROICanvas";
 import { LiveStreamPlayer } from "@/components/LiveStreamPlayer";
-import { ParameterControls } from "@/components/ParameterControls";
+import { ParameterControls, getModeDefaults } from "@/components/ParameterControls";
 import { TelemetryDashboard } from "@/components/TelemetryDashboard";
 import { VideoUploader } from "@/components/VideoUploader";
 import {
   ApiRequestError,
+  fetchAuthorizedText,
   getEventsCsvUrl,
   getFrame0Url,
   getStreamEventsCsvUrl,
@@ -51,6 +52,20 @@ import {
   VisionMode,
 } from "@/lib/types";
 
+const EMPTY_SUMMARY: SummaryMetrics = {
+  arrivals: 0,
+  departures: 0,
+  initial_occupants: 0,
+  still_present: 0,
+  n_completed: 0,
+  mean_dwell_completed: null,
+  median_dwell_completed: null,
+  mean_age_still_present: null,
+  frames: 0,
+  seconds: 0,
+  bays: null,
+};
+
 export default function StudioPage() {
   // Source & Execution Modes
   const [sourceType, setSourceType] = useState<SourceInputType>("file");
@@ -69,39 +84,16 @@ export default function StudioPage() {
   const [mode, setMode] = useState<VisionMode>("queue");
   const [detector, setDetector] = useState<DetectorType>("classical");
   const [polygon, setPolygon] = useState<[number, number][]>([]);
-  const [params, setParams] = useState<ProcessRequest>({
-    mode: "queue",
+  const [params, setParams] = useState<ProcessRequest>(() => ({
+    ...getModeDefaults("queue"),
     detector: "classical",
-    confirm_sec: 2.0,
-    grace_sec: 2.0,
-    initial_sec: 1.0,
-    track_buffer_sec: 2.5,
-    window_sec: 60.0,
-    link_dist_px: 60,
-    conf: 0.15,
-    imgsz: 960,
-    confirm_warn_sec: 5.0,
-    confirm_park_sec: 15.0,
-    stationary_only: true,
-  });
+  }));
 
   // Streaming Live Telemetry States
   const [livePacket, setLivePacket] = useState<LiveTelemetryPacket | null>(null);
   const [liveTimeSeries, setLiveTimeSeries] = useState<TimeSeriesRecord[]>([]);
   const [liveEvents, setLiveEvents] = useState<DwellEventRecord[]>([]);
-  const [liveSummary, setLiveSummary] = useState<SummaryMetrics>({
-    arrivals: 0,
-    departures: 0,
-    initial_occupants: 0,
-    still_present: 0,
-    n_completed: 0,
-    mean_dwell_completed: null,
-    median_dwell_completed: null,
-    mean_age_still_present: null,
-    frames: 0,
-    seconds: 0,
-    bays: null,
-  });
+  const [liveSummary, setLiveSummary] = useState<SummaryMetrics>(EMPTY_SUMMARY);
 
   // Loading & Error States
   const [isSnapshotLoading, setIsSnapshotLoading] = useState(false);
@@ -111,19 +103,39 @@ export default function StudioPage() {
   const [batchStartedAt, setBatchStartedAt] = useState<number | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
 
-  // WebSocket ref for automatic cleanup
+  // WebSocket refs for automatic cleanup & intentional-close tracking
   const wsRef = useRef<WebSocket | null>(null);
+  const wsClosingIntentionallyRef = useRef(false);
 
   // Active stage: 1 = upload, 2 = calibrate, 3 = telemetry
   const currentStage = activeResult || activeStream ? 3 : activeJob ? 2 : 1;
 
+  const closeActiveWebSocket = () => {
+    if (wsRef.current) {
+      wsClosingIntentionallyRef.current = true;
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+  };
+
+  const clearStreamAndTelemetryState = (nextMode?: VisionMode) => {
+    closeActiveWebSocket();
+    setActiveResult(null);
+    setActiveStream(null);
+    setStreamStopResult(null);
+    setLivePacket(null);
+    setLiveTimeSeries([]);
+    setLiveEvents([]);
+    setLiveSummary({
+      ...EMPTY_SUMMARY,
+      bays: nextMode === "parking_fixed" ? 69 : null,
+    });
+  };
+
   // Cleanup active WebSocket on component unmount
   useEffect(() => {
     return () => {
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
+      closeActiveWebSocket();
     };
   }, []);
 
@@ -131,12 +143,10 @@ export default function StudioPage() {
   const handleFileUpload = async (file: File) => {
     setError(null);
     setIsUploading(true);
+    clearStreamAndTelemetryState();
     try {
       const res = await uploadVideoFile(file);
       setActiveJob(res);
-      setActiveResult(null);
-      setActiveStream(null);
-      setStreamStopResult(null);
       setPolygon(res.default_roi || []);
 
       if (res.mode_suggestion) {
@@ -144,12 +154,13 @@ export default function StudioPage() {
         setMode(suggested);
         setParams((prev) => ({
           ...prev,
-          mode: suggested,
-          confirm_sec: suggested === "parking_fixed" ? 1.0 : 2.0,
-          imgsz: suggested === "parking_dynamic" ? 1280 : 960,
+          ...getModeDefaults(suggested),
         }));
       }
     } catch (err: any) {
+      clearStreamAndTelemetryState();
+      setActiveJob(null);
+      setPolygon([]);
       if (err instanceof ApiRequestError) {
         setError({ code: err.code, message: err.message, details: err.details });
       } else {
@@ -166,12 +177,10 @@ export default function StudioPage() {
   const handleLoadPreset = async (presetId: string) => {
     setError(null);
     setIsUploading(true);
+    clearStreamAndTelemetryState();
     try {
       const res = await loadPresetJob(presetId);
       setActiveJob(res);
-      setActiveResult(null);
-      setActiveStream(null);
-      setStreamStopResult(null);
       setPolygon(res.default_roi || []);
 
       const targetMode: VisionMode =
@@ -180,21 +189,13 @@ export default function StudioPage() {
       setDetector("classical");
       setParams((prev) => ({
         ...prev,
-        mode: targetMode,
+        ...getModeDefaults(targetMode),
         detector: "classical",
-        confirm_sec: targetMode === "parking_fixed" ? 1.0 : 2.0,
-        grace_sec: 2.0,
-        initial_sec: 1.0,
-        window_sec: 60.0,
-        link_dist_px: targetMode === "parking_fixed" ? null : 60,
-        track_buffer_sec: 2.5,
-        conf: 0.15,
-        imgsz: 960,
-        confirm_warn_sec: 5.0,
-        confirm_park_sec: 15.0,
-        stationary_only: true,
       }));
     } catch (err: any) {
+      clearStreamAndTelemetryState();
+      setActiveJob(null);
+      setPolygon([]);
       if (err instanceof ApiRequestError) {
         setError({ code: err.code, message: err.message, details: err.details });
       } else {
@@ -212,6 +213,7 @@ export default function StudioPage() {
     if (!rtspUrl.trim()) return;
     setError(null);
     setIsSnapshotLoading(true);
+    clearStreamAndTelemetryState();
     try {
       const res = await grabStreamSnapshot(rtspUrl.trim());
       setActiveJob({
@@ -224,10 +226,10 @@ export default function StudioPage() {
         default_roi: res.default_roi,
       });
       setPolygon(res.default_roi || []);
-      setActiveResult(null);
-      setActiveStream(null);
-      setStreamStopResult(null);
     } catch (err: any) {
+      clearStreamAndTelemetryState();
+      setActiveJob(null);
+      setPolygon([]);
       if (err instanceof ApiRequestError) {
         setError({ code: err.code, message: err.message, details: err.details });
       } else {
@@ -245,15 +247,7 @@ export default function StudioPage() {
     setMode(newMode);
     setParams((prev) => ({
       ...prev,
-      mode: newMode,
-      confirm_sec: newMode === "parking_fixed" ? 1.0 : 2.0,
-      confirm_warn_sec: prev.confirm_warn_sec ?? 5.0,
-      confirm_park_sec: prev.confirm_park_sec ?? 15.0,
-      stationary_only: prev.stationary_only ?? true,
-      link_dist_px: newMode === "parking_fixed" ? null : (prev.link_dist_px ?? 60),
-      track_buffer_sec: newMode === "parking_fixed" ? prev.track_buffer_sec : 2.5,
-      conf: prev.conf ?? 0.15,
-      imgsz: newMode === "parking_dynamic" ? 1280 : 960,
+      ...getModeDefaults(newMode),
     }));
   };
 
@@ -263,6 +257,7 @@ export default function StudioPage() {
     setError(null);
     setIsProcessing(true);
     setBatchStartedAt(Date.now());
+    clearStreamAndTelemetryState();
 
     try {
       const payload: ProcessRequest = {
@@ -274,8 +269,8 @@ export default function StudioPage() {
 
       const result = await runProcessJob(activeJob.job_id, payload);
       setActiveResult(result);
-      setActiveStream(null);
     } catch (err: any) {
+      clearStreamAndTelemetryState();
       if (err instanceof ApiRequestError) {
         setError({ code: err.code, message: err.message, details: err.details });
       } else {
@@ -295,12 +290,7 @@ export default function StudioPage() {
 
     setError(null);
     setIsProcessing(true);
-
-    // Close any previous WebSocket
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
-    }
+    clearStreamAndTelemetryState(mode);
 
     try {
       const streamReq = {
@@ -325,23 +315,6 @@ export default function StudioPage() {
 
       const streamRes = await startStream(streamReq);
       setActiveStream(streamRes);
-      setActiveResult(null);
-      setStreamStopResult(null);
-      setLiveTimeSeries([]);
-      setLiveEvents([]);
-      setLiveSummary({
-        arrivals: 0,
-        departures: 0,
-        initial_occupants: 0,
-        still_present: 0,
-        n_completed: 0,
-        mean_dwell_completed: null,
-        median_dwell_completed: null,
-        mean_age_still_present: null,
-        frames: 0,
-        seconds: 0,
-        bays: mode === "parking_fixed" ? 69 : null,
-      });
 
       // Smoothly scroll to Stage 3 so user immediately sees live video player
       setTimeout(() => {
@@ -349,6 +322,7 @@ export default function StudioPage() {
       }, 100);
 
       // Connect WebSocket telemetry
+      wsClosingIntentionallyRef.current = false;
       const wsUrl = getStreamTelemetryWsUrl(streamRes.stream_id);
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
@@ -418,13 +392,37 @@ export default function StudioPage() {
       };
 
       ws.onerror = (err) => {
+        if (wsRef.current !== ws || wsClosingIntentionallyRef.current) return;
         console.warn("WebSocket telemetry error:", err);
+        setLivePacket(null);
+        setError({
+          code: "STREAM_WS_ERROR",
+          message: "Live telemetry WebSocket connection encountered an error.",
+        });
       };
 
-      ws.onclose = () => {
-        console.info("WebSocket telemetry closed.");
+      ws.onclose = (event) => {
+        if (wsRef.current !== ws) return;
+        wsRef.current = null;
+        if (wsClosingIntentionallyRef.current) {
+          wsClosingIntentionallyRef.current = false;
+          return;
+        }
+        setLivePacket(null);
+        if (event.code === 1008) {
+          setError({
+            code: "UNAUTHORIZED_STREAM",
+            message: "Telemetry stream rejected connection (missing or invalid access token).",
+          });
+        } else if (event.code !== 1000 && event.code !== 1005) {
+          setError({
+            code: "STREAM_DISCONNECTED",
+            message: `Telemetry WebSocket disconnected unexpectedly (code ${event.code}).`,
+          });
+        }
       };
     } catch (err: any) {
+      clearStreamAndTelemetryState();
       if (err instanceof ApiRequestError) {
         setError({ code: err.code, message: err.message, details: err.details });
       } else {
@@ -455,11 +453,7 @@ export default function StudioPage() {
       const res = await stopStream(activeStream.stream_id);
       setStreamStopResult(res);
       setLiveSummary(res.summary);
-
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
+      closeActiveWebSocket();
 
       // Automatically trigger browser download of the finalized events.csv
       const csvUrl = getStreamEventsCsvUrl(activeStream.stream_id);
@@ -472,9 +466,8 @@ export default function StudioPage() {
 
       // Parse the complete events CSV to display the full historical ledger
       try {
-        const csvRes = await fetch(csvUrl);
-        if (csvRes.ok) {
-          const csvText = await csvRes.text();
+        const csvText = await fetchAuthorizedText(csvUrl);
+        if (csvText) {
           const lines = csvText.trim().split("\n");
           if (lines.length > 1) {
             const rows: DwellEventRecord[] = [];
@@ -512,17 +505,9 @@ export default function StudioPage() {
   };
 
   const handleResetWorkflow = () => {
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
-    }
+    clearStreamAndTelemetryState();
     setActiveJob(null);
-    setActiveResult(null);
-    setActiveStream(null);
-    setStreamStopResult(null);
-    setLivePacket(null);
-    setLiveTimeSeries([]);
-    setLiveEvents([]);
+    setPolygon([]);
     setBatchStartedAt(null);
     setError(null);
   };

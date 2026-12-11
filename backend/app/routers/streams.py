@@ -7,19 +7,24 @@ from pathlib import Path
 from uuid import uuid4
 
 import cv2
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse, StreamingResponse
 
 from app.config import settings
+from app.dependencies import require_api_auth, verify_websocket_auth
 from app.errors import NotFoundError, ValidationError
 from app.schemas.stream import (
+    CameraProfileCreate,
+    CameraProfileResponse,
     LiveTelemetryPacket,
     StreamSnapshotRequest,
     StreamSnapshotResponse,
     StreamStartRequest,
     StreamStartResponse,
     StreamStopResponse,
+    TelemetrySummaryRecord,
 )
+from app.services.camera_store import camera_store
 from app.services.frame_source import (
     LiveRTSPSource,
     RecordedFileSource,
@@ -32,7 +37,66 @@ logger = logging.getLogger("queue_parking_studio.streams")
 router = APIRouter(prefix="/api/streams", tags=["streams"])
 
 
-@router.post("/snapshot", response_model=StreamSnapshotResponse)
+@router.get(
+    "/cameras",
+    response_model=list[CameraProfileResponse],
+    dependencies=[Depends(require_api_auth)],
+)
+def list_camera_profiles() -> list[CameraProfileResponse]:
+    """List saved camera profiles with masked RTSP references."""
+    return [CameraProfileResponse(**item) for item in camera_store.list_camera_profiles()]
+
+
+@router.post(
+    "/cameras",
+    response_model=CameraProfileResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_api_auth)],
+)
+def create_camera_profile(req: CameraProfileCreate) -> CameraProfileResponse:
+    """Save a camera profile with encrypted/masked RTSP URL and auto-resume setting."""
+    thresholds = req.thresholds.model_dump() if req.thresholds else {}
+    saved = camera_store.save_camera_profile(
+        site_name=req.site_name,
+        rtsp_url=req.rtsp_url.strip(),
+        mode=req.mode,
+        detector=req.detector,
+        roi_polygon=req.roi_polygon,
+        thresholds=thresholds,
+        auto_resume=req.auto_resume,
+    )
+    return CameraProfileResponse(**saved)
+
+
+@router.delete(
+    "/cameras/{profile_id}",
+    dependencies=[Depends(require_api_auth)],
+)
+def delete_camera_profile(profile_id: str) -> dict[str, bool]:
+    """Delete a saved camera profile."""
+    if not camera_store.delete_camera_profile(profile_id):
+        raise NotFoundError(f"Camera profile not found: {profile_id}")
+    return {"deleted": True}
+
+
+@router.get(
+    "/telemetry/history",
+    response_model=list[TelemetrySummaryRecord],
+    dependencies=[Depends(require_api_auth)],
+)
+def list_telemetry_history(limit: int = 50) -> list[TelemetrySummaryRecord]:
+    """List persisted completed telemetry summaries."""
+    return [
+        TelemetrySummaryRecord(**item)
+        for item in camera_store.list_telemetry_summaries(limit=limit)
+    ]
+
+
+@router.post(
+    "/snapshot",
+    response_model=StreamSnapshotResponse,
+    dependencies=[Depends(require_api_auth)],
+)
 def grab_snapshot(req: StreamSnapshotRequest) -> StreamSnapshotResponse:
     """Grab a single snapshot frame from RTSP stream or local webcam for ROI canvas drawing."""
     url = req.rtsp_url.strip()
@@ -81,7 +145,11 @@ def grab_snapshot(req: StreamSnapshotRequest) -> StreamSnapshotResponse:
     )
 
 
-@router.post("/start", response_model=StreamStartResponse)
+@router.post(
+    "/start",
+    response_model=StreamStartResponse,
+    dependencies=[Depends(require_api_auth)],
+)
 def start_stream(req: StreamStartRequest) -> StreamStartResponse:
     """Start an asynchronous streaming worker from live RTSP or recorded video file."""
     if req.source_type == "rtsp":
@@ -142,7 +210,7 @@ def start_stream(req: StreamStartRequest) -> StreamStartResponse:
     )
 
 
-@router.get("/{stream_id}/mjpeg")
+@router.get("/{stream_id}/mjpeg", dependencies=[Depends(require_api_auth)])
 async def get_stream_mjpeg(stream_id: str):
     """Stream live annotated video frames using HTTP multipart/x-mixed-replace (MJPEG)."""
     worker = stream_manager.get_stream(stream_id)
@@ -179,6 +247,10 @@ async def get_stream_mjpeg(stream_id: str):
 @router.websocket("/{stream_id}/telemetry")
 async def stream_telemetry_ws(websocket: WebSocket, stream_id: str):
     """Broadcast real-time 1-second telemetry packets via WebSocket."""
+    if not verify_websocket_auth(websocket):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     worker = stream_manager.get_stream(stream_id)
     if not worker:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
@@ -209,7 +281,11 @@ async def stream_telemetry_ws(websocket: WebSocket, stream_id: str):
             pass
 
 
-@router.post("/{stream_id}/stop", response_model=StreamStopResponse)
+@router.post(
+    "/{stream_id}/stop",
+    response_model=StreamStopResponse,
+    dependencies=[Depends(require_api_auth)],
+)
 def stop_stream(stream_id: str) -> StreamStopResponse:
     """Stop active streaming worker, finalize DwellEngine, and flush final outputs."""
     worker = stream_manager.get_stream(stream_id)
@@ -228,7 +304,7 @@ def stop_stream(stream_id: str) -> StreamStopResponse:
     )
 
 
-@router.get("/{stream_id}/events.csv")
+@router.get("/{stream_id}/events.csv", dependencies=[Depends(require_api_auth)])
 def download_stream_events_csv(stream_id: str):
     """Download the generated events CSV for a streaming job."""
     csv_path = settings.workspace_dir / stream_id / "events.csv"
@@ -241,7 +317,7 @@ def download_stream_events_csv(stream_id: str):
     )
 
 
-@router.get("/{stream_id}/frame0")
+@router.get("/{stream_id}/frame0", dependencies=[Depends(require_api_auth)])
 def get_stream_frame0(stream_id: str):
     """Retrieve frame_0.jpg for the snapshot or stream."""
     frame0_path = settings.workspace_dir / stream_id / "frame_0.jpg"
@@ -250,7 +326,11 @@ def get_stream_frame0(stream_id: str):
     return FileResponse(frame0_path, media_type="image/jpeg")
 
 
-@router.get("/{stream_id}/status", response_model=LiveTelemetryPacket | None)
+@router.get(
+    "/{stream_id}/status",
+    response_model=LiveTelemetryPacket | None,
+    dependencies=[Depends(require_api_auth)],
+)
 def get_stream_status(stream_id: str) -> LiveTelemetryPacket | None:
     """Retrieve the latest telemetry packet without establishing a WebSocket."""
     worker = stream_manager.get_stream(stream_id)

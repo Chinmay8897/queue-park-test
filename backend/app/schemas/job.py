@@ -4,9 +4,21 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+MODE_DEFAULT_GRACE_SEC: dict[str, float] = {
+    "queue": 3.0,
+    "parking_fixed": 2.0,
+    "parking_dynamic": 15.0,
+}
+
+MODE_DEFAULT_CONFIRM_SEC: dict[str, float] = {
+    "queue": 2.0,
+    "parking_fixed": 1.0,
+    "parking_dynamic": 1.0,
+}
+
 
 def validate_parking_tracking_fields(req: Any) -> Any:
-    """Enforce Phase A parking threshold bounds and mode-specific default imgsz."""
+    """Enforce Phase A parking threshold bounds and mode-specific defaults."""
     if not (
         math.isfinite(req.confirm_warn_sec)
         and math.isfinite(req.confirm_park_sec)
@@ -17,6 +29,10 @@ def validate_parking_tracking_fields(req: Any) -> Any:
         )
     if "imgsz" not in req.model_fields_set and req.mode == "parking_dynamic":
         req.imgsz = 1280
+    if "grace_sec" not in req.model_fields_set and req.mode in MODE_DEFAULT_GRACE_SEC:
+        req.grace_sec = MODE_DEFAULT_GRACE_SEC[req.mode]
+    if "confirm_sec" not in req.model_fields_set and req.mode in MODE_DEFAULT_CONFIRM_SEC:
+        req.confirm_sec = MODE_DEFAULT_CONFIRM_SEC[req.mode]
     return req
 
 

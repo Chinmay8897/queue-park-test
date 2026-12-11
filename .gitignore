@@ -14,9 +14,11 @@ venv/
 .coverage
 htmlcov/
 
-# Workspace & Runtime Scratch
+# Workspace & Persistent SQLite Data
 backend/workspace/*
 !backend/workspace/.gitkeep
+backend/data/*
+!backend/data/.gitkeep
 
 # Ignore Large Media & ML Model Binaries
 *.mp4
@@ -25,11 +27,12 @@ backend/workspace/*
 *.mkv
 *.webm
 *.pt
+*.engine
 *.onnx
 *.npz
 *.tar.gz
 
-# Whitelist carPark.mp4 for fixed-bay benchmark tests & presets (~10.1 MB)
+# Whitelist carPark.mp4 for fixed-bay benchmark tests & presets (~10.1 MiB, already tracked)
 !core/Car_Parking_Space_Detection/Source Code/Assets/carPark.mp4
 
 # Node.js & Next.js
@@ -50,7 +53,10 @@ yarn-error.log*
 
 # Environment & IDE
 .env
+.env.*
+!.env.example
 .env.local
+.env.*.local
 .env.development.local
 .env.test.local
 .env.production.local

@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import { Sliders, Sparkles, Play, Loader2, Info, Radio } from "lucide-react";
 import { ParkingStatusLegend } from "@/components/ParkingStatusLegend";
 import {
@@ -10,6 +10,55 @@ import {
   SourceInputType,
   VisionMode,
 } from "@/lib/types";
+
+export function getModeDefaults(mode: VisionMode): ProcessRequest {
+  if (mode === "parking_fixed") {
+    return {
+      mode,
+      confirm_sec: 1.0,
+      grace_sec: 2.0,
+      initial_sec: 1.0,
+      link_dist_px: null,
+      track_buffer_sec: 1.0,
+      window_sec: 60.0,
+      conf: 0.15,
+      imgsz: 960,
+      confirm_warn_sec: 5.0,
+      confirm_park_sec: 15.0,
+      stationary_only: true,
+    };
+  }
+  if (mode === "parking_dynamic") {
+    return {
+      mode,
+      confirm_sec: 1.0,
+      grace_sec: 15.0,
+      initial_sec: 1.0,
+      link_dist_px: 60,
+      track_buffer_sec: 2.5,
+      window_sec: 60.0,
+      conf: 0.15,
+      imgsz: 1280,
+      confirm_warn_sec: 5.0,
+      confirm_park_sec: 15.0,
+      stationary_only: true,
+    };
+  }
+  return {
+    mode: "queue",
+    confirm_sec: 2.0,
+    grace_sec: 3.0,
+    initial_sec: 1.0,
+    link_dist_px: 60,
+    track_buffer_sec: 2.5,
+    window_sec: 60.0,
+    conf: 0.15,
+    imgsz: 960,
+    confirm_warn_sec: 5.0,
+    confirm_park_sec: 15.0,
+    stationary_only: true,
+  };
+}
 
 interface ParameterControlsProps {
   params: ProcessRequest;
@@ -30,20 +79,22 @@ export function ParameterControls({
   executionMode = "stream",
   sourceType = "file",
 }: ParameterControlsProps) {
+  const prevModeRef = useRef<VisionMode>(mode);
+
+  useEffect(() => {
+    if (prevModeRef.current !== mode) {
+      prevModeRef.current = mode;
+      onChangeParams((prev) => ({
+        ...prev,
+        ...getModeDefaults(mode),
+      }));
+    }
+  }, [mode, onChangeParams]);
+
   const loadColabDefaults = () => {
     onChangeParams((prev) => ({
       ...prev,
-      confirm_sec: mode === "parking_fixed" ? 1.0 : 2.0,
-      grace_sec: 2.0,
-      initial_sec: 1.0,
-      link_dist_px: mode === "parking_fixed" ? null : 60,
-      track_buffer_sec: mode === "parking_fixed" ? 1.0 : 2.5,
-      window_sec: 60.0,
-      conf: 0.15,
-      imgsz: mode === "parking_dynamic" ? 1280 : 960,
-      confirm_warn_sec: 5.0,
-      confirm_park_sec: 15.0,
-      stationary_only: true,
+      ...getModeDefaults(mode),
     }));
   };
 
@@ -190,7 +241,7 @@ export function ParameterControls({
           <input
             type="range"
             min="0"
-            max="10"
+            max={mode === "parking_dynamic" ? 30 : 10}
             step="0.5"
             value={params.grace_sec}
             onChange={(e) =>

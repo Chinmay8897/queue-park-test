@@ -87,3 +87,61 @@ class StreamStopResponse(BaseModel):
     total_seconds: float
     summary: SummaryMetrics
     events_csv_url: str
+
+
+class CameraProfileThresholds(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirm_sec: float = Field(default=1.0, ge=0.0)
+    grace_sec: float = Field(default=2.0, ge=0.0)
+    initial_sec: float = Field(default=1.0, ge=0.0)
+    link_dist_px: float | None = Field(default=60.0, ge=0.0)
+    track_buffer_sec: float = Field(default=2.5, ge=0.0)
+    window_sec: float = Field(default=60.0, gt=0.0)
+    conf: float = Field(default=0.15, ge=0.0, le=1.0)
+    imgsz: Literal[640, 960, 1280] = 960
+    confirm_warn_sec: float = 5.0
+    confirm_park_sec: float = 15.0
+    stationary_only: bool = True
+
+
+class CameraProfileCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    site_name: str = Field(min_length=1, max_length=120)
+    rtsp_url: str = Field(min_length=1, max_length=1024)
+    mode: Literal["queue", "parking_fixed", "parking_dynamic"]
+    detector: Literal["classical", "cnn"] | None = "classical"
+    roi_polygon: list[list[float]] | None = None
+    thresholds: CameraProfileThresholds | None = None
+    auto_resume: bool = False
+
+
+class CameraProfileResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    site_name: str
+    rtsp_url_masked: str
+    mode: Literal["queue", "parking_fixed", "parking_dynamic"]
+    detector: Literal["classical", "cnn"] | None = None
+    roi_polygon: list[list[float]] | None = None
+    thresholds: dict
+    auto_resume: bool
+    created_at: str
+    updated_at: str
+
+
+class TelemetrySummaryRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    run_id: str
+    run_type: str
+    camera_id: str | None = None
+    site_name: str | None = None
+    mode: str
+    frames_processed: int
+    total_seconds: float
+    summary: dict
+    created_at: str

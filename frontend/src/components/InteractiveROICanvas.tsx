@@ -39,20 +39,35 @@ export function InteractiveROICanvas({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
 
-  const [imageLoaded, setImageLoaded] = useState(false);
+  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
+  const imageLoaded = Boolean(frame0Url) && loadedUrl === frame0Url;
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
   const [showBayGrid, setShowBayGrid] = useState(mode === "parking_fixed");
 
-  // Load Frame 0 background image
+  // Load Frame 0 background image and clear stale pixels on URL change or error
   useEffect(() => {
+    if (!frame0Url) {
+      imageRef.current = null;
+      return;
+    }
+    let cancelled = false;
     const img = new Image();
     img.crossOrigin = "anonymous";
-    img.src = frame0Url;
     img.onload = () => {
+      if (cancelled) return;
       imageRef.current = img;
-      setImageLoaded(true);
+      setLoadedUrl(frame0Url);
+    };
+    img.onerror = () => {
+      if (cancelled) return;
+      imageRef.current = null;
+      setLoadedUrl(null);
+    };
+    img.src = frame0Url;
+    return () => {
+      cancelled = true;
     };
   }, [frame0Url]);
 

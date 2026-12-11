@@ -1,0 +1,36 @@
+# Version control & caches
+.git
+.gitignore
+.pytest_cache
+.ruff_cache
+__pycache__
+**/__pycache__
+**/*.py[cod]
+*.log
+
+# Node.js & Next.js build outputs
+node_modules
+**/node_modules
+frontend/.next
+.next
+frontend/out
+*.tsbuildinfo
+
+# Secrets & local environment files
+.env
+.env.*
+!.env.example
+
+# Runtime workspaces & persistent SQLite data
+backend/workspace/*
+!backend/workspace/.gitkeep
+backend/data/*
+
+# Large media & outputs (whitelist benchmark test/preset fixtures)
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+!core/Car_Parking_Space_Detection/Source Code/Assets/carPark.mp4
+!core/queue-parking-analytics/out/q_final/demo.mp4

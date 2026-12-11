@@ -481,15 +481,16 @@ class InferenceService:
         mode: str,
     ) -> dict:
         """Pipeline for Pedestrian Queue or Dynamic Vehicle Parking using YOLOv11m + ByteTrack."""
-        if not settings.yolo_model_path.is_file():
+        model_path = settings.get_yolo_model_path(req.imgsz)
+        if not model_path.is_file():
             raise InferenceExecutionError(
-                f"YOLO weights not found at {settings.yolo_model_path}"
+                f"YOLO weights not found at {model_path}"
             )
 
         from ultralytics import YOLO
 
         try:
-            model = YOLO(str(settings.yolo_model_path))
+            model = YOLO(str(model_path))
         except Exception as exc:
             raise InferenceExecutionError(f"Failed to load YOLO model: {exc}") from exc
 

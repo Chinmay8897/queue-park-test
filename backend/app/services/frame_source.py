@@ -19,10 +19,10 @@ def mask_credentials(url: str) -> str:
     """Mask credentials in RTSP/HTTP URLs for secure logging."""
     if not isinstance(url, str):
         return str(url)
-    # Mask user:pass@
-    masked = re.sub(r"://([^:]+):([^@]+)@", r"://***:***@", url)
+    # Mask user:pass@ without spanning across whitespace or path slashes
+    masked = re.sub(r"://([^/:@\s]+):([^/@\s]+)@", r"://***:***@", url)
     # Mask user@
-    masked = re.sub(r"://([^/@:]+)@", r"://***@", masked)
+    masked = re.sub(r"://([^/:@\s]+)@", r"://***@", masked)
     return masked
 
 
@@ -152,7 +152,7 @@ class RecordedFileSource(BaseFrameSource):
 class LiveRTSPSource(BaseFrameSource):
     """Threaded latest-frame producer with TCP transport, exponential reconnect, and bounded queue."""
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, wait_for_first_frame: bool = True):
         self.url = url
         self.masked_url = mask_credentials(url)
         self.device_id: int | str = (
@@ -170,6 +170,7 @@ class LiveRTSPSource(BaseFrameSource):
         self._height = 720
         self._fps = 25.0
         self._t_start: float | None = None
+        self._reconnect_count = 0
 
         # Start producer thread
         self._thread = threading.Thread(
@@ -179,13 +180,14 @@ class LiveRTSPSource(BaseFrameSource):
         )
         self._thread.start()
 
-        # Wait up to 5s for first frame to initialize width/height/fps
-        timeout = 5.0
-        start = time.time()
-        while time.time() - start < timeout and self._latest_frame is None:
-            if not self._is_alive:
-                break
-            time.sleep(0.05)
+        # Wait up to 5s for first frame to initialize width/height/fps unless disabled
+        if wait_for_first_frame:
+            timeout = 5.0
+            start = time.time()
+            while time.time() - start < timeout and self._latest_frame is None:
+                if not self._is_alive or self._stop_event.is_set():
+                    break
+                time.sleep(0.05)
 
     def _open_capture(self) -> cv2.VideoCapture | None:
         """Attempt to open cv2.VideoCapture with TCP transport for RTSP."""
@@ -222,23 +224,32 @@ class LiveRTSPSource(BaseFrameSource):
                 if cap is None or not cap.isOpened():
                     cap = self._open_capture()
                     if cap is None:
+                        self._reconnect_count += 1
                         logger.warning(
                             "Failed to connect to %s. Reconnecting in %.1fs...",
                             self.masked_url,
                             retry_delay,
+                            extra={"reconnect_count": self._reconnect_count},
                         )
                         if self._stop_event.wait(retry_delay):
                             break
                         retry_delay = min(max_delay, retry_delay * 2.0)
                         continue
                     else:
-                        logger.info("Connected to RTSP stream %s", self.masked_url)
+                        logger.info(
+                            "Connected to RTSP stream %s",
+                            self.masked_url,
+                            extra={"reconnect_count": self._reconnect_count},
+                        )
                         retry_delay = 1.0
 
                 ok, frame = cap.read()
                 if not ok or frame is None:
+                    self._reconnect_count += 1
                     logger.warning(
-                        "Frame drop/EOF on %s. Reconnecting...", self.masked_url
+                        "Frame drop/EOF on %s. Reconnecting...",
+                        self.masked_url,
+                        extra={"reconnect_count": self._reconnect_count},
                     )
                     cap.release()
                     cap = None
@@ -307,3 +318,7 @@ class LiveRTSPSource(BaseFrameSource):
     @property
     def progress_pct(self) -> float | None:
         return None
+
+    @property
+    def reconnect_count(self) -> int:
+        return self._reconnect_count

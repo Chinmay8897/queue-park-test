@@ -1,12 +1,15 @@
 """FastAPI router for job management, presets, uploads, inference, and assets."""
+import logging
 import shutil
+import threading
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Request, UploadFile, status
+from fastapi import APIRouter, Depends, Request, UploadFile, status
 from fastapi.responses import FileResponse
 
 from app.config import settings
+from app.dependencies import require_api_auth
 from app.errors import NotFoundError, ValidationError
 from app.schemas.job import (
     JobResultResponse,
@@ -14,10 +17,25 @@ from app.schemas.job import (
     ProcessRequest,
     UploadResponse,
 )
+from app.services.camera_store import camera_store
 from app.services.inference_service import InferenceService
 from app.services.video_normalizer import extract_frame0_and_meta, normalize_to_cfr
 
-router = APIRouter(prefix="/api/jobs", tags=["jobs"])
+logger = logging.getLogger("queue_parking_studio.jobs")
+
+router = APIRouter(
+    prefix="/api/jobs",
+    tags=["jobs"],
+    dependencies=[Depends(require_api_auth)],
+)
+
+_active_jobs_lock = threading.Lock()
+_active_job_ids: set[str] = set()
+
+
+def get_active_job_ids() -> set[str]:
+    with _active_jobs_lock:
+        return set(_active_job_ids)
 
 
 def _validate_job_id(job_id: str) -> Path:
@@ -98,68 +116,76 @@ async def upload_job(request: Request) -> UploadResponse:
     # Generate job ID and directory
     job_id = uuid.uuid4().hex[:12]
     job_dir = settings.workspace_dir / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
+    with _active_jobs_lock:
+        _active_job_ids.add(job_id)
+    try:
+        job_dir.mkdir(parents=True, exist_ok=True)
 
-    mode_suggestion = "queue"
-    input_filename = "raw_input.mp4"
-    raw_input_path = job_dir / input_filename
+        mode_suggestion = "queue"
+        input_filename = "raw_input.mp4"
+        raw_input_path = job_dir / input_filename
 
-    if preset_id:
-        if preset_id == "carpark":
-            src = settings.car_parking_src_path / "Assets" / "carPark.mp4"
-            mode_suggestion = "parking_fixed"
-            input_filename = "carPark.mp4"
-        elif preset_id == "queue_benchmark":
-            src = settings.queue_analytics_path / "out" / "q_final" / "demo.mp4"
-            mode_suggestion = "queue"
-            input_filename = "demo.mp4"
+        if preset_id:
+            if preset_id == "carpark":
+                src = settings.car_parking_src_path / "Assets" / "carPark.mp4"
+                mode_suggestion = "parking_fixed"
+                input_filename = "carPark.mp4"
+            elif preset_id == "queue_benchmark":
+                src = settings.queue_analytics_path / "out" / "q_final" / "demo.mp4"
+                mode_suggestion = "queue"
+                input_filename = "demo.mp4"
+            else:
+                shutil.rmtree(job_dir, ignore_errors=True)
+                raise NotFoundError(f"Unknown preset_id: {preset_id}")
+
+            if not src.is_file():
+                shutil.rmtree(job_dir, ignore_errors=True)
+                raise NotFoundError(f"Preset source video not found at {src}")
+
+            raw_input_path = job_dir / f"raw_input{src.suffix.lower()}"
+            shutil.copy2(src, raw_input_path)
+
+        elif upload_file:
+            orig_name = Path(upload_file.filename or "upload.mp4").name
+            ext = Path(orig_name).suffix.lower()
+
+            if ext not in settings.allowed_extensions:
+                shutil.rmtree(job_dir, ignore_errors=True)
+                raise ValidationError(
+                    f"Invalid file extension '{ext}'. Allowed extensions: {sorted(settings.allowed_extensions)}"
+                )
+
+            input_filename = orig_name
+            raw_input_path = job_dir / f"raw_input{ext}"
+
+            # Write file with configured upload limit check
+            size = 0
+            with open(raw_input_path, "wb") as f_out:
+                while chunk := await upload_file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > settings.max_upload_size_bytes:
+                        shutil.rmtree(job_dir, ignore_errors=True)
+                        raise ValidationError(
+                            f"File size exceeds {settings.max_upload_mb} MB upload limit"
+                        )
+                    f_out.write(chunk)
+
         else:
             shutil.rmtree(job_dir, ignore_errors=True)
-            raise NotFoundError(f"Unknown preset_id: {preset_id}")
-
-        if not src.is_file():
-            shutil.rmtree(job_dir, ignore_errors=True)
-            raise NotFoundError(f"Preset source video not found at {src}")
-
-        raw_input_path = job_dir / f"raw_input{src.suffix.lower()}"
-        shutil.copy2(src, raw_input_path)
-
-    elif upload_file:
-        orig_name = Path(upload_file.filename or "upload.mp4").name
-        ext = Path(orig_name).suffix.lower()
-
-        if ext not in settings.allowed_extensions:
-            shutil.rmtree(job_dir, ignore_errors=True)
             raise ValidationError(
-                f"Invalid file extension '{ext}'. Allowed extensions: {sorted(settings.allowed_extensions)}"
+                "Upload request must contain a file upload or a valid preset_id"
             )
 
-        input_filename = orig_name
-        raw_input_path = job_dir / f"raw_input{ext}"
-
-        # Write file with 500 MB limit check
-        size = 0
-        with open(raw_input_path, "wb") as f_out:
-            while chunk := await upload_file.read(1024 * 1024):
-                size += len(chunk)
-                if size > settings.max_upload_size_bytes:
-                    shutil.rmtree(job_dir, ignore_errors=True)
-                    raise ValidationError("File size exceeds 500 MB upload limit")
-                f_out.write(chunk)
-
-    else:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise ValidationError(
-            "Upload request must contain a file upload or a valid preset_id"
-        )
-
-    # Extract frame 0 and metadata
-    frame0_path = job_dir / "frame_0.jpg"
-    try:
-        meta = extract_frame0_and_meta(raw_input_path, frame0_path)
-    except Exception as exc:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise exc
+        # Extract frame 0 and metadata
+        frame0_path = job_dir / "frame_0.jpg"
+        try:
+            meta = extract_frame0_and_meta(raw_input_path, frame0_path)
+        except Exception as exc:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise exc
+    finally:
+        with _active_jobs_lock:
+            _active_job_ids.discard(job_id)
 
     w, h = meta["width"], meta["height"]
     default_roi = [
@@ -199,18 +225,40 @@ def process_job(job_id: str, req: ProcessRequest) -> JobResultResponse:
     target_fps = 24 if req.mode == "parking_fixed" else 25
     input_cfr_path = job_dir / "input_cfr.mp4"
 
-    normalize_to_cfr(
-        raw_video_path=raw_input_path,
-        output_cfr_path=input_cfr_path,
-        target_fps=target_fps,
-    )
+    with _active_jobs_lock:
+        _active_job_ids.add(job_id)
+    try:
+        normalize_to_cfr(
+            raw_video_path=raw_input_path,
+            output_cfr_path=input_cfr_path,
+            target_fps=target_fps,
+        )
 
-    # Run inference and dwell engine
-    result = InferenceService.run_inference(
-        job_dir=job_dir,
-        input_cfr_path=input_cfr_path,
-        req=req,
-    )
+        # Run inference and dwell engine
+        result = InferenceService.run_inference(
+            job_dir=job_dir,
+            input_cfr_path=input_cfr_path,
+            req=req,
+        )
+    finally:
+        with _active_jobs_lock:
+            _active_job_ids.discard(job_id)
+
+    try:
+        camera_store.save_telemetry_summary(
+            run_id=job_id,
+            run_type="batch",
+            mode=req.mode,
+            frames_processed=result.summary.frames or 0,
+            total_seconds=result.summary.seconds or 0.0,
+            summary=result.summary.model_dump(),
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to persist batch telemetry summary: %s",
+            exc,
+            extra={"job_id": job_id},
+        )
 
     return result
 
